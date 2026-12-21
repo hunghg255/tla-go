@@ -91,7 +91,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 		case *ast.ReturnStmt:
 			ret = in.returnValues(t, s, sc)
 			returned = true
-			t.root, t.decl = t.Frames[0].Scopes[0], t.Frames[0].Node.(*ast.FuncDecl)
+			t.root, t.ftype = t.Frames[0].Scopes[0], funcType(t.Frames[0].Node)
 			t.Frames = nil
 		case *ast.BlockStmt:
 			f.PC++
@@ -176,9 +176,13 @@ func (in *Interp) returnValues(t *Task, s *ast.ReturnStmt, sc *Scope) Tuple {
 			vals = append(vals, copyValue(in.eval(r, sc)))
 		}
 	}
+	if res := in.signature(t.Frames[0].Node).Results(); res.Len() == len(vals) {
+		for i := range vals {
+			vals[i] = in.typed(vals[i], res.At(i).Type(), s)
+		}
+	}
 	// Named results: write them back so deferred calls see and may change them.
-	decl := t.Frames[0].Node.(*ast.FuncDecl)
-	names := resultNames(decl)
+	names := resultNames(funcType(t.Frames[0].Node))
 	if names != nil {
 		root := t.Frames[0].Scopes[0]
 		for i, n := range names {
@@ -190,12 +194,28 @@ func (in *Interp) returnValues(t *Task, s *ast.ReturnStmt, sc *Scope) Tuple {
 	return vals
 }
 
-func resultNames(decl *ast.FuncDecl) []string {
-	if decl.Type.Results == nil {
+// signature is the type of a function frame's function.
+func (in *Interp) signature(n ast.Node) *types.Signature {
+	if lit, ok := n.(*ast.FuncLit); ok {
+		return in.m.Info.Types[lit].Type.(*types.Signature)
+	}
+	return in.m.Info.Defs[n.(*ast.FuncDecl).Name].Type().(*types.Signature)
+}
+
+// funcType is the type of a function frame's function.
+func funcType(n ast.Node) *ast.FuncType {
+	if lit, ok := n.(*ast.FuncLit); ok {
+		return lit.Type
+	}
+	return n.(*ast.FuncDecl).Type
+}
+
+func resultNames(ft *ast.FuncType) []string {
+	if ft.Results == nil {
 		return nil
 	}
 	var names []string
-	for _, f := range decl.Type.Results.List {
+	for _, f := range ft.Results.List {
 		if len(f.Names) == 0 {
 			return nil
 		}
@@ -209,17 +229,17 @@ func resultNames(decl *ast.FuncDecl) []string {
 // finish runs deferred calls and collects the results.
 func (in *Interp) finish(t *Task, ret Tuple, returned bool) Tuple {
 	var root *Scope
-	var decl *ast.FuncDecl
+	var ft *ast.FuncType
 	if t.root != nil {
-		root, decl = t.root, t.decl
+		root, ft = t.root, t.ftype
 	}
 	for len(t.Defers) > 0 {
 		d := t.Defers[len(t.Defers)-1]
 		t.Defers = t.Defers[:len(t.Defers)-1]
 		in.invoke(d.Call, d.Fn, d.Args)
 	}
-	if decl != nil {
-		if names := resultNames(decl); names != nil {
+	if ft != nil {
+		if names := resultNames(ft); names != nil {
 			out := make(Tuple, len(names))
 			for i, n := range names {
 				if s, j := root.lookup(n); s != nil {
@@ -241,7 +261,7 @@ func (in *Interp) endOfBlock(t *Task) {
 		in.nextRange(t, f)
 	default:
 		if f.Kind == frameFunc {
-			t.root, t.decl = f.Scopes[0], f.Node.(*ast.FuncDecl)
+			t.root, t.ftype = f.Scopes[0], funcType(f.Node)
 		}
 		t.Frames = t.Frames[:len(t.Frames)-1]
 	}
@@ -249,7 +269,13 @@ func (in *Interp) endOfBlock(t *Task) {
 
 func (in *Interp) nextIteration(t *Task, f *Frame) {
 	s := f.Node.(*ast.ForStmt)
-	loop := f.Scopes[0]
+	// Each iteration has its own loop variables (Go 1.22): a closure made
+	// in this iteration keeps this iteration's copy.
+	old := f.Scopes[0]
+	loop := &Scope{Parent: old.Parent, Names: append([]string(nil), old.Names...), Vals: make([]Value, len(old.Vals))}
+	for i, v := range old.Vals {
+		loop.Vals[i] = copyValue(v)
+	}
 	if s.Post != nil {
 		in.simple(s.Post, loop)
 	}
@@ -548,7 +574,7 @@ func (in *Interp) decl(s *ast.DeclStmt, sc *Scope) {
 				continue
 			}
 			if i < len(vals) {
-				sc.define(n.Name, vals[i])
+				sc.define(n.Name, in.typed(vals[i], in.m.Info.Defs[n].Type(), n))
 			} else {
 				sc.define(n.Name, in.Zero(in.m.Info.Defs[n].Type(), n))
 			}

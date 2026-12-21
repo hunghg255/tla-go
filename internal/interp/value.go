@@ -2,6 +2,7 @@ package interp
 
 import (
 	"fmt"
+	"go/ast"
 	"go/types"
 	"math"
 	"sort"
@@ -21,6 +22,7 @@ import (
 //	*ErrorObj                      an error made by errors.New or fmt.Errorf
 //	*MutexObj                      a sync.Mutex
 //	Tuple                          several results of one call
+//	*FuncVal                       a non-nil function value (nil is Nil)
 type Value any
 
 // Nil is the nil of interfaces and errors.
@@ -66,6 +68,35 @@ type MapEntry struct{ Key, Val Value }
 
 // Tuple holds the results of a call with several results.
 type Tuple []Value
+
+// FuncVal is a non-nil function value: a function or method declared in
+// the model (a method value carries its receiver), or a function literal
+// with the variables it captures. It never changes once made.
+type FuncVal struct {
+	Decl *ast.FuncDecl
+	Recv Value // the bound receiver of a method value
+	Lit  *ast.FuncLit
+	Env  *Scope // a literal's captured variables, shared with where they live
+}
+
+// Name is how a trace shows the function: F, T.M, (*T).M, or literal.
+func (f *FuncVal) Name() string {
+	if f.Decl == nil {
+		return "literal"
+	}
+	if f.Decl.Recv == nil || len(f.Decl.Recv.List) == 0 {
+		return f.Decl.Name.Name
+	}
+	switch t := f.Decl.Recv.List[0].Type.(type) {
+	case *ast.StarExpr:
+		if id, ok := t.X.(*ast.Ident); ok {
+			return "(*" + id.Name + ")." + f.Decl.Name.Name
+		}
+	case *ast.Ident:
+		return t.Name + "." + f.Decl.Name.Name
+	}
+	return f.Decl.Name.Name
+}
 
 func newMap() *MapObj { return &MapObj{Entries: map[string]*MapEntry{}} }
 
@@ -380,6 +411,9 @@ func format(b *strings.Builder, v Value) {
 		} else {
 			b.WriteString("unlocked")
 		}
+	case *FuncVal:
+		b.WriteString("func ")
+		b.WriteString(v.Name())
 	case Tuple:
 		b.WriteString("(")
 		for i, e := range v {

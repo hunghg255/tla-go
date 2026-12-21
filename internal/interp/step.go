@@ -205,7 +205,7 @@ func (in *Interp) InitStates() (out []*State, err error) {
 			if !ok {
 				continue
 			}
-			s.Globals[idx] = copyValue(in.eval(init.Rhs, nil))
+			s.Globals[idx] = in.typed(copyValue(in.eval(init.Rhs, nil)), init.Lhs[0].Type(), init.Rhs)
 		}
 		for _, decl := range in.m.Inits {
 			in.callUser(decl, decl, nil, nil)
@@ -276,7 +276,7 @@ func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err err
 		return nil, ErrNotEnabled
 	}
 	c := &cloner{memo: map[any]any{}}
-	t := in.newCallTask(a.Decl, nil, c.values(args), a.Decl)
+	t := in.newCallTask(a.Decl, nil, c.values(args), a.Decl, nil)
 	t.Action = action
 	t.Args = args
 	label := in.CallLabel(action, args)

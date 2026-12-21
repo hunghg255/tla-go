@@ -8,8 +8,8 @@ the library's own documentation, written as rules. The models are in
 | Code | Model | Inputs | Rules | Verdict |
 | --- | --- | --- | --- | --- |
 | `path.Clean`, `Split`, `Dir`, `Base` (Go 1.26 standard library) | [real_path_clean.go](../testdata/models/real_path_clean.go) | every path up to 4 characters from `a`, `/`, `.` (121 paths) | idempotent; no trailing slash except `/`; no `//`, `/./`, leading `./` or trailing `/.`; rooted stays rooted; `dir+file == path`; `Dir` has no trailing slash; `Base` is never empty | pass |
-| `golang.org/x/mod/semver` v0.44.0 | [real_semver.go](../testdata/models/real_semver.go) | every triple of 14 versions, valid and not (2744 triples) | `Compare` antisymmetric and transitive; equal only with the same `Canonical`; `Max` is an upper bound; `Canonical` is valid, idempotent, keeps the prerelease and drops the build | pass |
-| `github.com/sony/gobreaker` v1.0.0, the state machine of `CircuitBreaker` | [real_gobreaker.go](../testdata/models/real_gobreaker.go) | up to 4 concurrent requests, each succeeding or failing, interleaved with clock ticks | at most `MaxRequests` requests in half-open; nothing passes while open; counts of a generation add up; expiry matches the state; mutex free between calls | pass (945 states) |
+| `golang.org/x/mod/semver` v0.44.0 | [real_semver.go](../testdata/models/real_semver.go) | every triple of 14 versions, valid and not (2744 triples) | `Compare` antisymmetric and transitive; equal only with the same `Canonical`; `Max` is an upper bound; `Canonical` is valid, idempotent, keeps the prerelease and drops the build; `Sort` (`slices.SortFunc` with the package's own comparison) orders the triple | pass |
+| `github.com/sony/gobreaker` v1.0.0, the state machine of `CircuitBreaker` | [real_gobreaker.go](../testdata/models/real_gobreaker.go) | up to 4 concurrent requests, each succeeding or failing, interleaved with clock ticks | at most `MaxRequests` requests in half-open; nothing passes while open; counts of a generation add up; expiry matches the state; mutex free between calls; `OnStateChange` hears only allowed changes | pass (945 states) |
 
 No bug was found in this code. That is the expected result for code this
 widely used. To show that the rules can fail, each model was also checked
@@ -33,13 +33,10 @@ states.
   input is one initial state and every rule is checked on it. A named string
   type with constants (`type Ver string`) picks the interesting values.
 - **A state machine with a lock** (`gobreaker`): the methods are copied with
-  three mechanical changes, listed in the model's header:
-  - `time.Time` becomes a tick of a logical clock (`IsZero`, `Before` and
-    `Add` become `== 0`, `<` and `+`).
-  - The function fields `readyToTrip` and `isSuccessful` become a plain
-    function and the request's result.
-  - `onStateChange` is dropped.
-
+  one mechanical change: `time.Time` becomes a tick of a logical clock
+  (`IsZero`, `Before` and `Add` become `== 0`, `<` and `+`). The settings'
+  functions (`readyToTrip`, `isSuccessful`, `onStateChange`) stay function
+  fields; the harness fills them with closures, as a user would.
   `Execute` becomes `Request`: `beforeRequest`, then `tla.Yield()` for the
   request itself, then `afterRequest`. Other requests and the clock run
   during that pause.
@@ -54,14 +51,12 @@ states.
   timeout lies past the cap has no step left. `--check-deadlock` reports
   that, but it is a limit of the harness, not a bug. Check deadlock only
   when every state should have a way out.
-- **What is still missing:**
-  - Function values (`slices.SortFunc(list, compareVersion)`; `semver.Sort`
-    needs `//tla:ignore`).
-  - Function-typed struct fields (gobreaker's `Settings`).
-  - `time`.
-
-  These are the gaps that cost the most rewriting. See
-  [parity.md](parity.md).
-- Running the real code added the `strings` functions it needed: `Cut`,
+- **What it added to tla-go.** The first run needed function values
+  (`slices.SortFunc(list, compareVersion)` in semver, the callbacks in
+  gobreaker's settings). They now run natively: closures capture variables
+  by reference, and the sorts that take a function run Go's own sort. The
+  run also added the `strings` functions the code needed: `Cut`,
   `LastIndex`, `IndexByte`, `LastIndexByte`, `Compare`, `ContainsRune` and
   `ContainsAny`.
+- **What is still missing:** `time`, the one change left in gobreaker. See
+  [parity.md](parity.md).

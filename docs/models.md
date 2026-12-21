@@ -173,7 +173,8 @@ See [Go support](go-support.md) for the full list. In short: ints, floats,
 bools, strings, structs, arrays, slices, maps, pointers to structs,
 methods, control flow (`if`, `for`, `range`, `switch`,
 labels, `defer`), `errors`, `fmt.Sprintf`/`Errorf` with `%w`, the common
-`strings`, `strconv`, `slices` and `sort` functions, `sync.Mutex`. Not yet:
-goroutines (`go`), channels, `select`, closures, interfaces other than
+`strings`, `strconv`, `slices` and `sort` functions, `sync.Mutex`, function
+values and closures. Not yet:
+goroutines (`go`), channels, `select`, interfaces other than
 `error`, type switches and assertions, generics, imports of your own
 packages.

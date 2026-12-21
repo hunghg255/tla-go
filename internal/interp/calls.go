@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ const (
 	callErrorMethod
 	callLib
 	callBuiltin
+	callLit
 )
 
 // callable is a resolved function: what a call or a defer will run.
@@ -28,13 +30,15 @@ type callable struct {
 	kind callKind
 	decl *ast.FuncDecl
 	recv Value
-	name string // library or builtin name
+	name string       // library or builtin name
+	lit  *ast.FuncLit // a function literal and its captured variables
+	env  *Scope
 }
 
 // resolve finds what a call expression calls, evaluating its receiver.
 func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 	fun := ast.Unparen(call.Fun)
-	if ix, ok := fun.(*ast.IndexExpr); ok { // explicit instantiation f[int](x)
+	if ix, ok := fun.(*ast.IndexExpr); ok && in.isFuncName(ix.X) { // explicit instantiation f[int](x)
 		fun = ix.X
 	}
 	if ix, ok := fun.(*ast.IndexListExpr); ok {
@@ -49,6 +53,8 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 			if decl := in.m.Funcs[obj]; decl != nil {
 				return &callable{kind: callUser, decl: decl}
 			}
+		case *types.Var:
+			return in.funcCallable(call, in.eval(f, sc))
 		}
 		in.unsupported(call, "calling %s (only functions declared in the model can be called)", f.Name)
 	case *ast.SelectorExpr:
@@ -62,6 +68,9 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 			}
 		}
 		sel := in.m.Info.Selections[f]
+		if sel != nil && sel.Kind() == types.FieldVal {
+			return in.funcCallable(call, in.eval(f, sc))
+		}
 		if sel == nil || sel.Kind() != types.MethodVal {
 			in.unsupported(call, "calling %s", f.Sel.Name)
 		}
@@ -94,34 +103,119 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 			}
 			in.unsupported(call, "the method %s", method.FullName())
 		}
-		// Walk embedded fields to the receiver, then take its address or copy it.
-		recv := in.eval(f.X, sc)
-		idx := sel.Index()
-		for _, i := range idx[:len(idx)-1] {
-			recv = in.field(call, recv, i)
-		}
-		_, wantPtr := method.Type().(*types.Signature).Recv().Type().(*types.Pointer)
-		switch r := recv.(type) {
-		case *StructVal:
-			if wantPtr {
-				recv = PtrVal{Target: r}
-			} else {
-				recv = copyValue(r)
-			}
-		case PtrVal:
-			if !wantPtr {
-				if r.Target == nil {
-					in.runtimeErr(call, "invalid memory address or nil pointer dereference")
-				}
-				recv = copyValue(r.Target)
-			}
-		default:
-			recv = copyValue(recv)
-		}
-		return &callable{kind: callUser, decl: decl, recv: recv}
+		return &callable{kind: callUser, decl: decl, recv: in.receiver(call, f, sel, sc)}
 	}
-	in.unsupported(call, "calling a function value")
-	return nil
+	return in.funcCallable(call, in.eval(fun, sc))
+}
+
+// isFuncName reports whether e names a declared function, as in f[int].
+func (in *Interp) isFuncName(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		_, ok := in.m.Info.Uses[e].(*types.Func)
+		return ok
+	case *ast.SelectorExpr:
+		_, ok := in.m.Info.Uses[e.Sel].(*types.Func)
+		return ok && in.m.Info.Selections[e] == nil
+	}
+	return false
+}
+
+// receiver evaluates the receiver of x.M: it walks embedded fields, then
+// takes the receiver's address or copies it, as the method wants.
+func (in *Interp) receiver(at ast.Node, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+	method := sel.Obj().(*types.Func)
+	recv := in.eval(f.X, sc)
+	idx := sel.Index()
+	for _, i := range idx[:len(idx)-1] {
+		recv = in.field(at, recv, i)
+	}
+	_, wantPtr := method.Type().(*types.Signature).Recv().Type().(*types.Pointer)
+	switch r := recv.(type) {
+	case *StructVal:
+		if wantPtr {
+			return PtrVal{Target: r}
+		}
+		return copyValue(r)
+	case PtrVal:
+		if !wantPtr {
+			if r.Target == nil {
+				in.runtimeErr(at, "invalid memory address or nil pointer dereference")
+			}
+			return copyValue(r.Target)
+		}
+		return r
+	}
+	return copyValue(recv)
+}
+
+// callValue calls the function value f, as a library function does with
+// the function it is given.
+func (in *Interp) callValue(call *ast.CallExpr, f Value, args ...Value) Value {
+	return in.invoke(call, in.funcCallable(call, f), args)
+}
+
+// funcCallable is what calling the function value v runs.
+func (in *Interp) funcCallable(call *ast.CallExpr, v Value) *callable {
+	fv, ok := v.(*FuncVal)
+	if !ok {
+		if isNilValue(v) {
+			in.runtimeErr(call, "invalid memory address or nil pointer dereference")
+		}
+		in.unsupported(call, "calling %s", Format(v))
+	}
+	if fv.Decl != nil {
+		// A method value's receiver was copied when the value was made;
+		// each call gets its own copy of that.
+		return &callable{kind: callUser, decl: fv.Decl, recv: copyValue(fv.Recv)}
+	}
+	return &callable{kind: callLit, lit: fv.Lit, env: fv.Env}
+}
+
+// closure makes the function value of a literal. It captures the
+// variables it uses from the functions around it, by reference.
+func (in *Interp) closure(lit *ast.FuncLit, sc *Scope) *FuncVal {
+	names := in.freeVars(lit)
+	env := &Scope{Names: names, Vals: make([]Value, len(names)), Refs: make([]Cell, len(names))}
+	for i, n := range names {
+		s, j := sc.lookup(n)
+		if s == nil {
+			in.unsupported(lit, "the variable %s is not in scope here", n)
+		}
+		env.Refs[i] = Cell{s, j}
+	}
+	return &FuncVal{Lit: lit, Env: env}
+}
+
+// freeVars lists the local variables a literal uses that are declared
+// outside it, in the order they first appear.
+func (in *Interp) freeVars(lit *ast.FuncLit) []string {
+	if names, ok := in.free[lit]; ok {
+		return names
+	}
+	var names []string
+	seen := map[types.Object]bool{}
+	ast.Inspect(lit.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		v, ok := in.m.Info.Uses[id].(*types.Var)
+		if !ok || v.IsField() || seen[v] {
+			return true
+		}
+		if _, global := in.m.VarIndex[v]; global {
+			return true
+		}
+		if v.Pos() >= lit.Pos() && v.Pos() < lit.End() {
+			return true
+		}
+		seen[v] = true
+		names = append(names, id.Name)
+		return true
+	})
+	in.free[lit] = names
+	return names
 }
 
 // args evaluates a call's arguments, spreading f(g()) where g has several results.
@@ -202,18 +296,27 @@ func (in *Interp) invoke(call *ast.CallExpr, fn *callable, args []Value) Value {
 		return e.Msg
 	case callLib:
 		return in.library(call, fn.name, args)
+	case callLit:
+		return in.callFunc(call, fn.lit, nil, args, fn.env)
 	case callBuiltin:
 		in.unsupported(call, "deferring the builtin %s", fn.name)
 	}
 	return nil
 }
 
-// newCallTask makes the frames for calling decl.
-func (in *Interp) newCallTask(decl *ast.FuncDecl, recv Value, args []Value, at ast.Node) *Task {
-	sig := in.m.Info.Defs[decl.Name].Type().(*types.Signature)
-	sc := &Scope{}
-	if decl.Recv != nil && len(decl.Recv.List) > 0 && len(decl.Recv.List[0].Names) > 0 {
-		sc.define(decl.Recv.List[0].Names[0].Name, recv)
+// newCallTask makes the frames for calling fn, a *ast.FuncDecl or an
+// *ast.FuncLit whose captured variables are in env.
+func (in *Interp) newCallTask(fn ast.Node, recv Value, args []Value, at ast.Node, env *Scope) *Task {
+	var sig *types.Signature
+	sc := &Scope{Parent: env}
+	switch fn := fn.(type) {
+	case *ast.FuncDecl:
+		sig = in.m.Info.Defs[fn.Name].Type().(*types.Signature)
+		if fn.Recv != nil && len(fn.Recv.List) > 0 && len(fn.Recv.List[0].Names) > 0 {
+			sc.define(fn.Recv.List[0].Names[0].Name, recv)
+		}
+	case *ast.FuncLit:
+		sig = in.m.Info.Types[fn].Type.(*types.Signature)
 	}
 	params := sig.Params()
 	if sig.Variadic() {
@@ -234,7 +337,7 @@ func (in *Interp) newCallTask(decl *ast.FuncDecl, recv Value, args []Value, at a
 	}
 	for i := 0; i < params.Len(); i++ {
 		if i < len(args) {
-			sc.define(params.At(i).Name(), args[i])
+			sc.define(params.At(i).Name(), in.typed(args[i], params.At(i).Type(), at))
 		}
 	}
 	results := sig.Results()
@@ -243,17 +346,26 @@ func (in *Interp) newCallTask(decl *ast.FuncDecl, recv Value, args []Value, at a
 			sc.define(name, in.Zero(results.At(i).Type(), at))
 		}
 	}
-	return &Task{Frames: []*Frame{{Kind: frameFunc, Node: decl, Scopes: []*Scope{sc}}}}
+	return &Task{Frames: []*Frame{{Kind: frameFunc, Node: fn, Scopes: []*Scope{sc}}}}
 }
 
 func (in *Interp) callUser(call ast.Node, decl *ast.FuncDecl, recv Value, args []Value) Value {
 	if decl.Body == nil {
 		in.unsupported(call, "the function %s has no body", decl.Name.Name)
 	}
-	t := in.newCallTask(decl, recv, args, call)
+	return in.callFunc(call, decl, recv, args, nil)
+}
+
+// callFunc runs a declared function or a literal to its end.
+func (in *Interp) callFunc(call ast.Node, fn ast.Node, recv Value, args []Value, env *Scope) Value {
+	t := in.newCallTask(fn, recv, args, call, env)
 	status, results := in.run(t, true)
 	if status != statusDone {
-		in.unsupported(call, "%s waits (tla.Yield or a mutex), but only an action's own statements may wait", decl.Name.Name)
+		name := "a function literal"
+		if decl, ok := fn.(*ast.FuncDecl); ok {
+			name = decl.Name.Name
+		}
+		in.unsupported(call, "%s waits (tla.Yield or a mutex), but only an action's own statements may wait", name)
 	}
 	if len(results) == 1 {
 		return results[0]
@@ -272,6 +384,7 @@ func (in *Interp) CallRule(decl *ast.FuncDecl, globals, old []Value) (v Value, e
 }
 
 func (in *Interp) convert(at ast.Node, v Value, t types.Type) Value {
+	v = in.typed(v, t, at)
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		info := u.Info()
@@ -418,7 +531,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 				if lit, ok := a.(*ast.CompositeLit); ok && lit.Type == nil {
 					v = in.compositeLit(lit, et, sc)
 				} else {
-					v = copyValue(in.eval(a, sc))
+					v = in.typed(copyValue(in.eval(a, sc)), et, a)
 				}
 				vals = append(vals, v)
 			}
@@ -697,6 +810,46 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		elems := a[0].(SliceVal).elems()
 		sort.SliceStable(elems, func(i, j int) bool { return compareValues(elems[i], elems[j]) < 0 })
 		return Tuple{}
+	case "slices.SortFunc", "slices.SortStableFunc":
+		elems := a[0].(SliceVal).elems()
+		cmp := func(x, y Value) int {
+			return int(in.callValue(call, a[1], copyValue(x), copyValue(y)).(int64))
+		}
+		if name == "slices.SortFunc" {
+			pdqsortCmpFunc(elems, 0, len(elems), bits.Len(uint(len(elems))), cmp)
+		} else {
+			stableCmpFunc(elems, len(elems), cmp)
+		}
+		return Tuple{}
+	case "sort.Slice", "sort.SliceStable":
+		sl, ok := a[0].(SliceVal)
+		if !ok {
+			in.unsupported(call, "%s on %s", name, Format(a[0]))
+		}
+		elems := sl.elems()
+		data := lessSwap{
+			Less: func(i, j int) bool { return in.callValue(call, a[1], int64(i), int64(j)).(bool) },
+			Swap: func(i, j int) { elems[i], elems[j] = elems[j], elems[i] },
+		}
+		if name == "sort.Slice" {
+			pdqsort_func(data, 0, len(elems), bits.Len(uint(len(elems))))
+		} else {
+			stable_func(data, len(elems))
+		}
+		return Tuple{}
+	case "slices.IndexFunc", "slices.ContainsFunc":
+		for i, e := range a[0].(SliceVal).elems() {
+			if in.callValue(call, a[1], copyValue(e)).(bool) {
+				if name == "slices.ContainsFunc" {
+					return true
+				}
+				return int64(i)
+			}
+		}
+		if name == "slices.ContainsFunc" {
+			return false
+		}
+		return int64(-1)
 	case "slices.Reverse":
 		elems := a[0].(SliceVal).elems()
 		for i, j := 0, len(elems)-1; i < j; i, j = i+1, j-1 {

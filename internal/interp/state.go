@@ -25,8 +25,8 @@ type Task struct {
 	Waiting *MutexObj // the mutex this task is blocked on, if any
 	Line    int       // where it is paused, for the trace
 
-	root *Scope        // set when the function frame ends, to read named results
-	decl *ast.FuncDecl // the function the task runs
+	root  *Scope        // set when the function frame ends, to read named results
+	ftype *ast.FuncType // the type of the function the task runs
 }
 
 type frameKind uint8
@@ -62,6 +62,14 @@ type Scope struct {
 	Parent *Scope
 	Names  []string
 	Vals   []Value
+	Refs   []Cell // set in a closure's scope: Names[i] lives at Refs[i]
+}
+
+// Cell is one variable: a slot of a scope. A closure refers to the cells
+// it captures, so it sees and makes changes, as in Go.
+type Cell struct {
+	Scope *Scope
+	Idx   int
 }
 
 // Deferred is a call registered with defer.
@@ -75,6 +83,9 @@ func (s *Scope) lookup(name string) (*Scope, int) {
 	for sc := s; sc != nil; sc = sc.Parent {
 		for i := len(sc.Names) - 1; i >= 0; i-- {
 			if sc.Names[i] == name {
+				if sc.Refs != nil {
+					return sc.Refs[i].Scope, sc.Refs[i].Idx
+				}
 				return sc, i
 			}
 		}
@@ -98,6 +109,8 @@ func (f *Frame) body() *Scope { return f.Scopes[len(f.Scopes)-1] }
 func (f *Frame) stmts() []ast.Stmt {
 	switch n := f.Node.(type) {
 	case *ast.FuncDecl:
+		return n.Body.List
+	case *ast.FuncLit:
 		return n.Body.List
 	case *ast.BlockStmt:
 		return n.List
@@ -235,6 +248,15 @@ func (e *encoder) value(v Value) {
 		} else {
 			e.byte('0')
 		}
+	case *FuncVal:
+		e.byte('c')
+		if v.Decl != nil {
+			e.int(int64(e.nodes[v.Decl]))
+			e.value(v.Recv)
+			return
+		}
+		e.int(int64(e.nodes[v.Lit]))
+		e.env(v.Env)
 	case Tuple:
 		e.byte('t')
 		e.int(int64(len(v)))
@@ -243,6 +265,27 @@ func (e *encoder) value(v Value) {
 		}
 	default:
 		panic("encode: unknown value")
+	}
+}
+
+// cell writes a variable, or a back-reference to it: a closure and the
+// function it was made in may share it.
+func (e *encoder) cell(c Cell) {
+	if e.seen(c) {
+		return
+	}
+	e.value(c.Scope.Vals[c.Idx])
+}
+
+// env writes the variables a closure captured, the only ones it can reach.
+func (e *encoder) env(sc *Scope) {
+	if sc == nil {
+		e.byte('-')
+		return
+	}
+	e.int(int64(len(sc.Refs)))
+	for _, r := range sc.Refs {
+		e.cell(r)
 	}
 }
 
@@ -271,7 +314,7 @@ func (e *encoder) task(t *Task) {
 			e.int(int64(len(sc.Names)))
 			for i, n := range sc.Names {
 				e.str(n)
-				e.value(sc.Vals[i])
+				e.cell(Cell{sc, i})
 			}
 		}
 	}
@@ -279,6 +322,7 @@ func (e *encoder) task(t *Task) {
 	for _, d := range t.Defers {
 		e.int(int64(e.nodes[d.Call]))
 		e.value(d.Fn.recv)
+		e.env(d.Fn.env)
 		for _, a := range d.Args {
 			e.value(a)
 		}
@@ -403,6 +447,15 @@ func (c *cloner) value(v Value) Value {
 		out := &MutexObj{Held: v.Held}
 		c.memo[v] = out
 		return out
+	case *FuncVal:
+		if done, ok := c.memo[v]; ok {
+			return done.(*FuncVal)
+		}
+		out := &FuncVal{Decl: v.Decl, Lit: v.Lit}
+		c.memo[v] = out
+		out.Recv = c.value(v.Recv)
+		out.Env = c.scope(v.Env)
+		return out
 	case Tuple:
 		out := make(Tuple, len(v))
 		for i, x := range v {
@@ -411,6 +464,28 @@ func (c *cloner) value(v Value) Value {
 		return out
 	}
 	return v
+}
+
+// scope copies a scope once, so the closures that capture its variables
+// and the frames that declare them keep sharing them.
+func (c *cloner) scope(sc *Scope) *Scope {
+	if sc == nil {
+		return nil
+	}
+	if done, ok := c.memo[sc]; ok {
+		return done.(*Scope)
+	}
+	out := &Scope{Names: append([]string(nil), sc.Names...)}
+	c.memo[sc] = out
+	out.Parent = c.scope(sc.Parent)
+	out.Vals = c.values(sc.Vals)
+	if sc.Refs != nil {
+		out.Refs = make([]Cell, len(sc.Refs))
+		for i, r := range sc.Refs {
+			out.Refs[i] = Cell{c.scope(r.Scope), r.Idx}
+		}
+	}
+	return out
 }
 
 func (c *cloner) values(vs []Value) []Value {
@@ -426,20 +501,18 @@ func (c *cloner) values(vs []Value) []Value {
 
 func (c *cloner) task(t *Task) *Task {
 	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line}
-	var parent *Scope
 	for _, f := range t.Frames {
 		nf := &Frame{Kind: f.Kind, Node: f.Node, PC: f.PC, Label: f.Label, Idx: f.Idx,
 			Switch: f.Switch, Clause: f.Clause, RangeX: c.value(f.RangeX), RangeKeys: c.values(f.RangeKeys)}
 		for _, sc := range f.Scopes {
-			ns := &Scope{Parent: parent, Names: append([]string(nil), sc.Names...), Vals: c.values(sc.Vals)}
-			nf.Scopes = append(nf.Scopes, ns)
-			parent = ns
+			nf.Scopes = append(nf.Scopes, c.scope(sc))
 		}
 		out.Frames = append(out.Frames, nf)
 	}
 	for _, d := range t.Defers {
 		fn := *d.Fn
 		fn.recv = c.value(fn.recv)
+		fn.env = c.scope(fn.env)
 		out.Defers = append(out.Defers, &Deferred{Call: d.Call, Fn: &fn, Args: c.values(d.Args)})
 	}
 	if t.Waiting != nil {

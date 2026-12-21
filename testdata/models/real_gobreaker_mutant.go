@@ -7,13 +7,11 @@
 // mutation: afterRequest no longer drops a result from an older generation,
 // so a slow request's failure lands in the counts of a newer one.
 //
-// The methods below are the library's, with three mechanical changes,
-// because tla-go does not run time.Time or function fields yet:
-//   - time.Time is an int64 tick of a logical clock (0 is the zero time):
-//     t.IsZero() -> t == 0, t.Before(u) -> t < u, t.Add(d) -> t + d;
-//   - readyToTrip is defaultReadyToTrip with a threshold of 1, and
-//     isSuccessful is the success flag of the request;
-//   - onStateChange is nil.
+// The methods below are the library's, with one mechanical change, because
+// tla-go does not run time.Time yet: time.Time is an int64 tick of a
+// logical clock (0 is the zero time), so t.IsZero() is t == 0, t.Before(u)
+// is t < u and t.Add(d) is t + d. The settings' functions are kept: the
+// harness gives ReadyToTrip and OnStateChange, as a user would.
 //
 // Each Request is one call of Execute: beforeRequest, the request itself
 // (a pause: other requests and the clock may run), then afterRequest.
@@ -72,9 +70,13 @@ func (c *Counts) clear() {
 }
 
 type CircuitBreaker struct {
-	maxRequests uint32
-	interval    int64
-	timeout     int64
+	name          string
+	maxRequests   uint32
+	interval      int64
+	timeout       int64
+	readyToTrip   func(counts Counts) bool
+	isSuccessful  func(err error) bool
+	onStateChange func(name string, from State, to State)
 
 	mutex      sync.Mutex
 	state      State
@@ -83,8 +85,8 @@ type CircuitBreaker struct {
 	expiry     int64
 }
 
-func readyToTrip(counts Counts) bool {
-	return counts.ConsecutiveFailures > 1
+func defaultIsSuccessful(err error) bool {
+	return err == nil
 }
 
 func (cb *CircuitBreaker) beforeRequest() (uint64, error) {
@@ -135,7 +137,7 @@ func (cb *CircuitBreaker) onFailure(state State, now int64) {
 	switch state {
 	case StateClosed:
 		cb.counts.onFailure()
-		if readyToTrip(cb.counts) {
+		if cb.readyToTrip(cb.counts) {
 			cb.setState(StateOpen, now)
 		}
 	case StateHalfOpen:
@@ -162,9 +164,14 @@ func (cb *CircuitBreaker) setState(state State, now int64) {
 		return
 	}
 
+	prev := cb.state
 	cb.state = state
 
 	cb.toNewGeneration(now)
+
+	if cb.onStateChange != nil {
+		cb.onStateChange(cb.name, prev, state)
+	}
 }
 
 func (cb *CircuitBreaker) toNewGeneration(now int64) {
@@ -190,7 +197,24 @@ func (cb *CircuitBreaker) toNewGeneration(now int64) {
 
 // MaxRequests 2, Interval 2, Timeout 1; the clock starts at 1 so that
 // expiry 0 means "no expiry", as the zero time.Time does.
-var cb = CircuitBreaker{maxRequests: 2, interval: 2, timeout: 1, generation: 1, expiry: 3}
+var cb = CircuitBreaker{
+	name:         "cb",
+	maxRequests:  2,
+	interval:     2,
+	timeout:      1,
+	readyToTrip:  func(counts Counts) bool { return counts.ConsecutiveFailures > 1 },
+	isSuccessful: defaultIsSuccessful,
+	onStateChange: func(name string, from State, to State) {
+		lastFrom, lastTo = from, to
+	},
+	generation: 1,
+	expiry:     3,
+}
+
+// The last change OnStateChange was told of.
+var lastFrom, lastTo State
+
+var errFailed = errors.New("the request failed")
 
 var clock int64 = 1
 
@@ -215,7 +239,11 @@ func Request(success bool) {
 	if cb.generation == generation && cb.state == StateHalfOpen {
 		admittedHalfOpen--
 	}
-	cb.afterRequest(generation, success)
+	var reqErr error
+	if !success {
+		reqErr = errFailed
+	}
+	cb.afterRequest(generation, cb.isSuccessful(reqErr))
 	if cb.state != StateHalfOpen {
 		admittedHalfOpen = 0
 	}
@@ -260,4 +288,17 @@ func Unlocked() bool {
 		return true
 	}
 	return false
+}
+
+// OnStateChange hears only of the changes the state machine allows.
+func ValidChanges() bool {
+	switch {
+	case lastFrom == lastTo:
+		return lastFrom == StateClosed // nothing changed yet
+	case lastFrom == StateClosed:
+		return lastTo == StateOpen
+	case lastFrom == StateOpen:
+		return lastTo == StateHalfOpen
+	}
+	return lastTo == StateClosed || lastTo == StateOpen
 }

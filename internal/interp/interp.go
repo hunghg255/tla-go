@@ -28,6 +28,7 @@ type Interp struct {
 	globals []Value
 	old     []Value // the state before the step, for tla.Old
 	steps   int
+	free    map[*ast.FuncLit][]string // freeVars, worked out once per literal
 }
 
 // New makes an interpreter for a model.
@@ -44,7 +45,7 @@ func New(m *model.Model, opts Options) *Interp {
 	if opts.StepLimit == 0 {
 		opts.StepLimit = 1_000_000
 	}
-	return &Interp{m: m, opts: opts}
+	return &Interp{m: m, opts: opts, free: map[*ast.FuncLit][]string{}}
 }
 
 // Model returns the model the interpreter runs.
@@ -105,6 +106,20 @@ func (in *Interp) tick(n ast.Node) {
 
 // ---- types ----
 
+// typed gives an untyped nil the type it is stored as: a nil slice, map,
+// pointer or function is that type's zero value, so it behaves, prints and
+// counts as one state the same way however it was made.
+func (in *Interp) typed(v Value, t types.Type, at ast.Node) Value {
+	if _, ok := v.(Nil); !ok || t == nil {
+		return v
+	}
+	switch t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer:
+		return in.Zero(t, at)
+	}
+	return v
+}
+
 func (in *Interp) typeOf(e ast.Expr) types.Type {
 	if tv, ok := in.m.Info.Types[e]; ok {
 		return tv.Type
@@ -154,7 +169,7 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 		return (*MapObj)(nil)
 	case *types.Pointer:
 		return PtrVal{}
-	case *types.Interface:
+	case *types.Interface, *types.Signature:
 		return Nil{}
 	}
 	in.unsupported(at, "values of type %s", t)
@@ -278,6 +293,8 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 		return in.binary(e, sc)
 	case *ast.CallExpr:
 		return in.call(e, sc)
+	case *ast.FuncLit:
+		return in.closure(e, sc)
 	case *ast.SelectorExpr:
 		return in.selector(e, sc)
 	case *ast.IndexExpr:
@@ -295,8 +312,6 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 		return p.Target
 	case *ast.TypeAssertExpr:
 		in.unsupported(e, "type assertions")
-	case *ast.FuncLit:
-		in.unsupported(e, "function literals (closures)")
 	}
 	in.unsupported(e, "the expression %T", e)
 	return nil
@@ -317,9 +332,23 @@ func (in *Interp) evalIdent(id *ast.Ident, sc *Scope) Value {
 		}
 		in.unsupported(id, "the variable %s is not in scope here", id.Name)
 	case *types.Nil:
+		// The type checker records the type nil takes from its context:
+		// a nil slice, map or pointer is that type's zero value.
+		if tv, ok := in.m.Info.Types[id]; ok && tv.Type != nil {
+			if b, ok := tv.Type.(*types.Basic); !ok || b.Kind() != types.UntypedNil {
+				return in.Zero(tv.Type, id)
+			}
+		}
 		return Nil{}
 	case *types.Const:
 		return in.constValue(types.TypeAndValue{Type: o.Type(), Value: o.Val()})
+	case *types.Func:
+		if decl := in.m.Funcs[o]; decl != nil && decl.Body != nil {
+			if o.Type().(*types.Signature).TypeParams() != nil {
+				in.unsupported(id, "a generic function used as a value")
+			}
+			return &FuncVal{Decl: decl}
+		}
 	}
 	in.unsupported(id, "the name %s used as a value", id.Name)
 	return nil
@@ -512,7 +541,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		if lit, ok := x.(*ast.CompositeLit); ok && lit.Type == nil {
 			return in.compositeLit(lit, et, sc)
 		}
-		return copyValue(in.eval(x, sc))
+		return in.typed(copyValue(in.eval(x, sc)), et, x)
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
@@ -589,10 +618,15 @@ func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
 	}
 	if id, ok := e.X.(*ast.Ident); ok {
 		if _, ok := in.m.Info.Uses[id].(*types.PkgName); ok {
-			in.unsupported(e, "%s.%s", id.Name, e.Sel.Name)
+			in.unsupported(e, "%s.%s used as a value (library functions can only be called)", id.Name, e.Sel.Name)
 		}
 	}
-	in.unsupported(e, "method values (a method used without calling it)")
+	if sel, ok := in.m.Info.Selections[e]; ok && sel.Kind() == types.MethodVal {
+		if decl := in.m.Funcs[sel.Obj().(*types.Func)]; decl != nil && decl.Body != nil {
+			return &FuncVal{Decl: decl, Recv: in.receiver(e, e, sel, sc)}
+		}
+	}
+	in.unsupported(e, "this method used as a value")
 	return nil
 }
 
@@ -713,6 +747,7 @@ func setSlot(slot *Value, v Value) {
 
 // store assigns v to the place e names.
 func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
+	v = in.typed(v, in.typeOf(e), e)
 	switch e := e.(type) {
 	case *ast.ParenExpr:
 		in.store(e.X, sc, v)

@@ -45,9 +45,11 @@ done; unticked ones are the roadmap, most valuable first in each section.
       deterministic `time.Now`, `rand`, `uuid`): `time.Now`, `time.After`,
       `context.WithTimeout` on a clock tla-go moves. Checking gobreaker
       ([real-code.md](real-code.md)) needed `time.Time` rewritten by hand.
-- [ ] Closures and function values, interfaces other than `error`, type
-      switches and assertions, generics. Function values come first: real
-      code passes them (`slices.SortFunc`, callbacks in a settings struct).
+- [x] Function values and closures (variables captured by reference,
+      per-iteration loop variables), with `slices.SortFunc`, `sort.Slice`
+      and their stable forms running Go's own sort. Native engine only.
+- [ ] Interfaces other than `error`, type switches and assertions,
+      generics.
 - [ ] Checks: an exported `func() error` as a rule that must return nil
       (tla-py's checks that only have to run).
 

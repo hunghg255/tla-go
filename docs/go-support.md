@@ -18,12 +18,12 @@ never guesses. `tla-go --explain` lists what is checked.
 | --- | --- |
 | Types | `bool`, every integer type (wrapping as Go does, unsigned included), `float32`/`float64`, `string`, structs, arrays, slices, maps, pointers to structs, named types and their constants, `error`, `sync.Mutex` |
 | Statements | `if` (with init), `for` (three-clause, condition, infinite), `range` over ints, slices, arrays, strings and maps, `switch` (with init, no tag, `fallthrough`), labels with `break`/`continue`, `return` (named results too), `defer` (any call), `:=`, `=`, `op=`, `++`/`--`, multiple assignment |
-| Functions | functions and methods (value and pointer receivers) declared in the model, variadic helpers, several results, `func init()` |
+| Functions | functions and methods (value and pointer receivers) declared in the model, variadic helpers, several results, `func init()`; function values: function literals (closures), declared functions and method values used as values, function-typed variables, fields, slice elements and results, calling them, `defer func() {...}()` |
 | Builtins | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.Unwrap`, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
-| `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`; `sort.Ints`, `sort.Strings` |
+| `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
 | `sync` | `Mutex.Lock`, `Unlock`, `TryLock` on package-level mutexes and mutex fields |
 | `tla` | `Yield`, `Assume`, `Old` |
 
@@ -40,9 +40,24 @@ Semantics to know:
   order matters.
 - **Integers wrap** at their type's size, as in Go. Integer division by
   zero is a runtime error.
+- **Closures capture variables, not values**, as in Go: a closure and the
+  function that made it change the same variable, across steps too (a
+  closure kept in a state variable can change a local of a call paused at
+  `tla.Yield`). Each iteration of a `for` loop has its own loop variables
+  (Go 1.22). Calling a nil function is a runtime error.
+- **Sorting with a function is Go's own sort.** `slices.SortFunc`,
+  `sort.Slice` and their stable forms run the standard library's code, so
+  equal elements end in the same order, and the function is called as
+  often, as in the compiled program.
+- **A function value prints by name** in a trace: `func double`,
+  `func (*Counter).Inc` for a method value, `func literal` for a closure.
+  Two states differ when their functions differ, or their closures
+  captured different variables or values.
 
-Not supported yet: goroutines (`go`), channels, `select`, closures and
-function values, method values, interfaces other than `error` (and type
+Not supported yet: goroutines (`go`), channels, `select`, library
+functions used as values (`strings.Map(unicode.ToUpper, s)`), method
+expressions (`T.M`), action parameters of function type (there is no set
+of every function to try), interfaces other than `error` (and type
 switches and assertions), generics (generic functions are skipped),
 `goto`, calls to packages other than those listed above (including your
 own packages), `sync.WaitGroup`, `sync.RWMutex`, `time`, `math/rand`.
@@ -61,6 +76,7 @@ The translator covers what the native engine does, except:
 - `mu.Lock()` inside a loop; labeled `break`/`continue`;
 - variadic functions; error values and the `strings`, `strconv`, `fmt`,
   `slices` and `sort` functions;
+- function values (closures, functions kept in variables or fields);
 - `func init()`;
 - integer overflow (TLA+ integers don't wrap).
 

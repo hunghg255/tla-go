@@ -371,6 +371,8 @@ import (
 	"math"
 	"os"
 	"reflect"
+	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -536,9 +538,31 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			return
 		}
 		tlaFmt(b, v.Elem())
+	case reflect.Func:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("func " + tlaFuncName(runtime.FuncForPC(v.Pointer()).Name()))
 	default:
 		fmt.Fprintf(b, "%v", v)
 	}
+}
+
+var tlaLiteralName = regexp.MustCompile("(^glob\\.)|(\\.func[0-9]+(\\.[0-9]+)*$)")
+
+// tlaFuncName turns the compiler's name of a function into the trace's:
+// main.F is F, main.(*T).M-fm (a method value) is (*T).M, and a function
+// literal (main.F.func1, main.glob..func1) is literal.
+func tlaFuncName(name string) string {
+	name = strings.TrimPrefix(name, "main.")
+	if m, ok := strings.CutSuffix(name, "-fm"); ok {
+		return m
+	}
+	if tlaLiteralName.MatchString(name) {
+		return "literal"
+	}
+	return name
 }
 
 func tlaList(b *strings.Builder, v reflect.Value) {

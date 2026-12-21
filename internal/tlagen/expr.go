@@ -55,6 +55,11 @@ func (g *gen) expr(e ast.Expr, en *env) string {
 	if tv, ok := g.m.Info.Types[e]; ok && tv.Value != nil {
 		return g.constant(tv, e)
 	}
+	if t := g.typeOf(e); t != nil {
+		if _, ok := t.Underlying().(*types.Signature); ok {
+			g.fail(e, "function values (a function used without calling it)")
+		}
+	}
 	switch e := e.(type) {
 	case *ast.ParenExpr:
 		return g.expr(e.X, en)
@@ -293,6 +298,11 @@ func (g *gen) callExpr(call *ast.CallExpr, en *env) string {
 			old := *en
 			old.old = true
 			return g.expr(call.Args[0], &old)
+		}
+	}
+	if t := g.typeOf(call.Fun); t != nil {
+		if _, ok := t.Underlying().(*types.Signature); ok {
+			g.fail(call, "calling a function value")
 		}
 	}
 	g.fail(call, "this call")

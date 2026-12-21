@@ -150,7 +150,7 @@ func (vs ByVersion) Less(i, j int) bool { return compareVersion(vs[i], vs[j]) < 
 // Sort sorts a list of semantic version strings using [Compare] and falls back
 // to use [strings.Compare] if both versions are considered equal.
 //
-//tla:ignore (calls with a function value)
+//tla:ignore (a helper the rules call, not an action)
 func Sort(list []string) {
 	slices.SortFunc(list, compareVersion)
 }
@@ -456,4 +456,11 @@ func CanonicalValid() bool {
 	c := Canonical(v)
 	return IsValid(c) && Canonical(c) == c && Compare(v, c) == 0 &&
 		Build(c) == "" && Prerelease(c) == Prerelease(v)
+}
+
+// Sort orders by Compare, and equal versions by their text.
+func SortOrders() bool {
+	list := []string{string(x), string(y), string(z)}
+	Sort(list)
+	return compareVersion(list[0], list[1]) <= 0 && compareVersion(list[1], list[2]) <= 0
 }

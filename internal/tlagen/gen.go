@@ -111,12 +111,42 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 		g.fail(m.Inits[0], "func init (give the variables their first values with initializers)")
 	}
 	for i, v := range m.Vars {
+		if hasFunc(v.Obj.Type(), map[types.Type]bool{}) {
+			g.fail(&ast.Ident{NamePos: v.Obj.Pos(), Name: v.Name}, "function values (the variable %s holds a function)", v.Name)
+		}
 		g.globals = append(g.globals, tlaName(v.Name))
 		if model.IsMutex(v.Obj.Type()) {
 			g.mutexes[i] = true
 		}
 	}
 	return g.module(), nil
+}
+
+// hasFunc reports whether values of type t can hold a function.
+func hasFunc(t types.Type, seen map[types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Signature:
+		return true
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if hasFunc(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
+	case *types.Slice:
+		return hasFunc(u.Elem(), seen)
+	case *types.Array:
+		return hasFunc(u.Elem(), seen)
+	case *types.Map:
+		return hasFunc(u.Key(), seen) || hasFunc(u.Elem(), seen)
+	case *types.Pointer:
+		return hasFunc(u.Elem(), seen)
+	}
+	return false
 }
 
 func (g *gen) newName(prefix string) string {
