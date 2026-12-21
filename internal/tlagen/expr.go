@@ -69,6 +69,9 @@ func (g *gen) expr(e ast.Expr, en *env) string {
 				}
 				return en.ps.globals[idx]
 			}
+			if a, ok := en.lookupAlias(e.Name); ok {
+				return g.expr(a.expr, a.env)
+			}
 			if v, ok := en.lookup(e.Name); ok {
 				return v
 			}
@@ -127,9 +130,12 @@ func (g *gen) expr(e ast.Expr, en *env) string {
 		}
 		x := g.expr(e.X, en)
 		t := g.typeOf(e.X)
-		for _, idx := range sel.Index() {
-			if _, isPtr := t.Underlying().(*types.Pointer); isPtr {
-				g.fail(e, "pointers")
+		for n, idx := range sel.Index() {
+			if p, isPtr := t.Underlying().(*types.Pointer); isPtr {
+				if n > 0 || !g.isAlias(e.X, en) {
+					g.fail(e, "pointers")
+				}
+				t = p.Elem()
 			}
 			st := t.Underlying().(*types.Struct)
 			f := st.Field(idx)
@@ -263,6 +269,9 @@ func (g *gen) callExpr(call *ast.CallExpr, en *env) string {
 			}
 		}
 	case *ast.SelectorExpr:
+		if decl, recv := g.userFunc(call); decl != nil && recv != nil {
+			return g.helperCall(call, decl, en)
+		}
 		if id, ok := f.X.(*ast.Ident); ok {
 			if pkg, ok := g.m.Info.Uses[id].(*types.PkgName); ok && pkg.Imported().Path() == model.TlaPath && f.Sel.Name == "Old" {
 				if !en.step {
@@ -356,6 +365,9 @@ func (g *gen) builtin(call *ast.CallExpr, name string, en *env) string {
 func (g *gen) helperCall(call *ast.CallExpr, decl *ast.FuncDecl, en *env) string {
 	h := g.helper(decl)
 	var args []string
+	if _, recv := g.userFunc(call); recv != nil {
+		args = append(args, g.expr(recv, en))
+	}
 	for _, a := range call.Args {
 		args = append(args, g.expr(a, en))
 	}
@@ -381,20 +393,27 @@ func (g *gen) helper(decl *ast.FuncDecl) *helper {
 	if h, ok := g.helpers[decl]; ok {
 		return h
 	}
-	if decl.Recv != nil {
-		g.fail(decl, "methods")
-	}
 	sig := g.m.Info.Defs[decl.Name].Type().(*types.Signature)
-	if sig.Results().Len() != 1 {
-		g.fail(decl, "%s must return one value to be used in an expression", decl.Name.Name)
+	if sig.Results().Len() == 0 {
+		g.fail(decl, "%s returns nothing, so it cannot be used in an expression", decl.Name.Name)
 	}
 	if sig.Variadic() {
 		g.fail(decl, "variadic functions")
 	}
 	h := &helper{name: "F_" + decl.Name.Name}
+	if decl.Recv != nil {
+		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+			g.fail(decl, "a method with a pointer receiver used in an expression")
+		}
+		h.name = "M_" + strings.TrimPrefix(types.TypeString(sig.Recv().Type(), func(*types.Package) string { return "" }), "*") + "_" + decl.Name.Name
+	}
 	g.helpers[decl] = h
 	en := &env{g: g, locals: map[string]string{}, ps: &pathState{}}
 	var params []string
+	if decl.Recv != nil && len(decl.Recv.List[0].Names) > 0 {
+		params = append(params, "p_recv")
+		en.define(decl.Recv.List[0].Names[0].Name, "p_recv")
+	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		p := "p_" + sig.Params().At(i).Name()
 		params = append(params, p)
@@ -404,7 +423,7 @@ func (g *gen) helper(decl *ast.FuncDecl) *helper {
 		params = append(params, "G_"+name)
 		en.ps.globals = append(en.ps.globals, "G_"+name)
 	}
-	body := g.pure(decl.Body.List, en, decl)
+	body := g.translate([]frame{{stmts: decl.Body.List, env: en}}, g.valueKont(decl))
 	head := h.name
 	if len(params) > 0 {
 		head += "(" + strings.Join(params, ", ") + ")"
@@ -421,7 +440,7 @@ func (g *gen) helper(decl *ast.FuncDecl) *helper {
 // assignments calls emit for each variable an assignment statement sets,
 // with the TLA+ expression of its new value. A compound target such as
 // m[k].f is turned into a new value of the whole variable m.
-func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, value string)) {
+func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, tenv *env, value string)) {
 	switch s := s.(type) {
 	case *ast.IncDecStmt:
 		op := "+"
@@ -441,7 +460,12 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, value 
 			g.fail(s, "the assignment %s", s.Tok)
 		}
 		var vals []string
-		if len(s.Lhs) == 2 && len(s.Rhs) == 1 {
+		if tup, ok := g.typeOf(s.Rhs[0]).(*types.Tuple); ok && len(s.Lhs) > 1 && len(s.Rhs) == 1 {
+			t := g.expr(s.Rhs[0], en)
+			for i := 0; i < tup.Len(); i++ {
+				vals = append(vals, fmt.Sprintf("(%s)[%d]", t, i+1))
+			}
+		} else if len(s.Lhs) == 2 && len(s.Rhs) == 1 {
 			ix, ok := ast.Unparen(s.Rhs[0]).(*ast.IndexExpr)
 			if !ok {
 				g.fail(s, "assigning several results")
@@ -462,7 +486,7 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, value 
 			}
 			if s.Tok == token.DEFINE {
 				if id := l.(*ast.Ident); g.m.Info.Defs[id] != nil {
-					emit(&defineTarget{id}, vals[i])
+					emit(&defineTarget{id}, en, vals[i])
 					continue
 				}
 			}
@@ -485,7 +509,7 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, value 
 				} else {
 					v = g.zero(g.m.Info.Defs[n].Type(), n)
 				}
-				emit(&defineTarget{n}, v)
+				emit(&defineTarget{n}, en, v)
 			}
 		}
 	default:
@@ -496,12 +520,16 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, value 
 // defineTarget marks a new local variable (:= or var).
 type defineTarget struct{ *ast.Ident }
 
-func (g *gen) assignTo(l ast.Expr, value string, en *env, emit func(ast.Expr, string)) {
+func (g *gen) assignTo(l ast.Expr, value string, en *env, emit func(ast.Expr, *env, string)) {
 	switch l := l.(type) {
 	case *ast.ParenExpr:
 		g.assignTo(l.X, value, en, emit)
 	case *ast.Ident:
-		emit(l, value)
+		if a, ok := en.lookupAlias(l.Name); ok {
+			g.assignTo(a.expr, value, a.env, emit)
+			return
+		}
+		emit(l, en, value)
 	case *ast.IndexExpr:
 		x := g.expr(l.X, en)
 		k := g.expr(l.Index, en)
@@ -518,7 +546,7 @@ func (g *gen) assignTo(l ast.Expr, value string, en *env, emit func(ast.Expr, st
 		if !ok || sel.Kind() != types.FieldVal || len(sel.Index()) != 1 {
 			g.fail(l, "assigning to %s", l.Sel.Name)
 		}
-		if _, isPtr := g.typeOf(l.X).Underlying().(*types.Pointer); isPtr {
+		if _, isPtr := g.typeOf(l.X).Underlying().(*types.Pointer); isPtr && !g.isAlias(l.X, en) {
 			g.fail(l, "pointers")
 		}
 		x := g.expr(l.X, en)
@@ -535,4 +563,14 @@ func (g *gen) isPanic(call *ast.CallExpr) bool {
 		}
 	}
 	return false
+}
+
+// isAlias reports whether e names a pointer receiver of an inlined method.
+func (g *gen) isAlias(e ast.Expr, en *env) bool {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, ok = en.lookupAlias(id.Name)
+	return ok
 }

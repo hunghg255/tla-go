@@ -160,19 +160,18 @@ func (e *encoder) value(v Value) {
 	case Nil, nil:
 		e.byte('n')
 	case SliceVal:
+		// Only what the slice shows counts: between steps slices are
+		// compacted (see cloner), so capacity is not part of the state.
 		e.byte('l')
-		if v.Arr == nil {
+		if v.Arr == nil || v.Len == 0 {
 			e.byte('0')
 			return
 		}
-		e.int(int64(v.Off))
-		e.int(int64(v.Len))
-		e.int(int64(v.Cap))
-		if e.seen(v.Arr) {
+		if e.seen(sliceKey{v.Arr, v.Off, v.Len}) {
 			return
 		}
-		e.int(int64(len(v.Arr.Elems)))
-		for _, x := range v.Arr.Elems {
+		e.int(int64(v.Len))
+		for _, x := range v.elems() {
 			e.value(x)
 		}
 	case *ArrayVal:
@@ -315,25 +314,32 @@ func (in *Interp) EncodeGlobals(s *State) []byte {
 
 // ---- cloning ----
 
+type sliceKey struct {
+	arr      *ArrayObj
+	off, len int
+}
+
 type cloner struct{ memo map[any]any }
 
 func (c *cloner) value(v Value) Value {
 	switch v := v.(type) {
 	case SliceVal:
-		if v.Arr == nil {
-			return v
+		// Slices are compacted: a fresh array holding exactly what the
+		// slice shows. Two slices with the same view keep sharing it. An
+		// empty slice becomes nil, as in TLA+, where both are <<>>.
+		if v.Arr == nil || v.Len == 0 {
+			return SliceVal{}
 		}
-		if done, ok := c.memo[v.Arr]; ok {
-			v.Arr = done.(*ArrayObj)
-			return v
+		key := sliceKey{v.Arr, v.Off, v.Len}
+		if done, ok := c.memo[key]; ok {
+			return SliceVal{Arr: done.(*ArrayObj), Len: v.Len, Cap: v.Len}
 		}
-		arr := &ArrayObj{Elems: make([]Value, len(v.Arr.Elems))}
-		c.memo[v.Arr] = arr
-		for i, x := range v.Arr.Elems {
+		arr := &ArrayObj{Elems: make([]Value, v.Len)}
+		c.memo[key] = arr
+		for i, x := range v.elems() {
 			arr.Elems[i] = c.value(x)
 		}
-		v.Arr = arr
-		return v
+		return SliceVal{Arr: arr, Len: v.Len, Cap: v.Len}
 	case *ArrayVal:
 		if done, ok := c.memo[v]; ok {
 			return done.(*ArrayVal)

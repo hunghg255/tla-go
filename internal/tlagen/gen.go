@@ -404,79 +404,6 @@ func (g *gen) declNode(v *model.Var) ast.Node {
 
 // ---- rules: functions without effects, as expressions ----
 
-// rule translates a function that takes nothing and returns a bool. With
-// step set, it is a rule about a step: variables mean their value after the
-// step, and tla.Old(e) their value before it.
-func (g *gen) rule(decl *ast.FuncDecl, step bool) string {
-	e := newEnv(g, step)
-	return g.pure(decl.Body.List, e, decl)
-}
-
-// pure translates statements that only compute a result.
-func (g *gen) pure(stmts []ast.Stmt, e *env, fn *ast.FuncDecl) string {
-	if len(stmts) == 0 {
-		g.fail(fn, "%s can end without returning a value", fn.Name.Name)
-	}
-	s, rest := stmts[0], stmts[1:]
-	switch s := s.(type) {
-	case *ast.ReturnStmt:
-		if len(s.Results) != 1 {
-			g.fail(s, "returning several values")
-		}
-		return g.expr(s.Results[0], e)
-	case *ast.IfStmt:
-		e2 := e.child()
-		var pre string
-		if s.Init != nil {
-			pre = g.pureSimple(s.Init, e2)
-		}
-		cond := g.expr(s.Cond, e2)
-		thenPart := g.pure(append(append([]ast.Stmt{}, s.Body.List...), rest...), e2.child(), fn)
-		var elsePart string
-		switch el := s.Else.(type) {
-		case nil:
-			elsePart = g.pure(rest, e2.child(), fn)
-		case *ast.BlockStmt:
-			elsePart = g.pure(append(append([]ast.Stmt{}, el.List...), rest...), e2.child(), fn)
-		case *ast.IfStmt:
-			elsePart = g.pure(append([]ast.Stmt{el}, rest...), e2.child(), fn)
-		}
-		return pre + "IF " + cond + "\n    THEN " + indent(thenPart) + "\n    ELSE " + indent(elsePart)
-	case *ast.SwitchStmt:
-		return g.pure(append([]ast.Stmt{switchToIf(s)}, rest...), e, fn)
-	case *ast.BlockStmt:
-		return g.pure(append(append([]ast.Stmt{}, s.List...), rest...), e, fn)
-	case *ast.EmptyStmt:
-		return g.pure(rest, e, fn)
-	case *ast.AssignStmt, *ast.DeclStmt, *ast.IncDecStmt:
-		pre := g.pureSimple(s, e)
-		return pre + g.pure(rest, e, fn)
-	case *ast.ExprStmt:
-		if call, ok := s.X.(*ast.CallExpr); ok {
-			if g.isPanic(call) {
-				return "Assert(FALSE, " + tlaString("panic") + ")"
-			}
-		}
-	}
-	g.fail(s, "the statement %T in a function that computes a value", s)
-	return ""
-}
-
-// pureSimple translates an assignment to locals into a LET.
-func (g *gen) pureSimple(s ast.Stmt, e *env) string {
-	var out strings.Builder
-	g.assignments(s, e, func(target ast.Expr, value string) {
-		id, ok := target.(*ast.Ident)
-		if !ok || e.isGlobal(id) {
-			g.fail(s, "a function that computes a value may only assign local variables")
-		}
-		name := g.newName("l")
-		fmt.Fprintf(&out, "LET %s == %s IN\n    ", name, value)
-		e.set(id.Name, name)
-	})
-	return out.String()
-}
-
 func indent(s string) string { return strings.ReplaceAll(s, "\n", "\n    ") }
 
 // switchToIf rewrites a switch without fallthrough as an if chain.
@@ -532,16 +459,46 @@ func switchToIf(s *ast.SwitchStmt) ast.Stmt {
 // Each block has its own env; all envs of one path share one pathState,
 // which holds the package variables.
 type env struct {
-	g      *gen
-	parent *env
-	locals map[string]string
-	order  []string
-	ps     *pathState
-	step   bool // a step rule: globals are primed, tla.Old unprimes
-	old    bool // inside tla.Old
+	g       *gen
+	parent  *env
+	locals  map[string]string
+	order   []string
+	ps      *pathState
+	aliases map[string]aliasRef
+	step    bool // a step rule: globals are primed, tla.Old unprimes
+	old     bool // inside tla.Old
 }
 
-type pathState struct{ globals []string }
+func (e *env) alias(name string, expr ast.Expr, target *env) {
+	if e.aliases == nil {
+		e.aliases = map[string]aliasRef{}
+	}
+	e.aliases[name] = aliasRef{expr, target}
+}
+
+func (e *env) lookupAlias(name string) (aliasRef, bool) {
+	for x := e; x != nil; x = x.parent {
+		if _, ok := x.locals[name]; ok {
+			return aliasRef{}, false
+		}
+		if a, ok := x.aliases[name]; ok {
+			return a, true
+		}
+	}
+	return aliasRef{}, false
+}
+
+type pathState struct {
+	globals []string
+	defers  []int // mutexes to unlock when the action ends (defer mu.Unlock())
+}
+
+// aliasRef makes a name stand for an expression of another scope: the
+// pointer receiver of an inlined method.
+type aliasRef struct {
+	expr ast.Expr
+	env  *env
+}
 
 func newEnv(g *gen, step bool) *env {
 	e := &env{g: g, locals: map[string]string{}, step: step, ps: &pathState{}}
@@ -574,6 +531,9 @@ func (e *env) cloneChain(ps *pathState, memo map[*env]*env) *env {
 	}
 	out.order = append([]string{}, e.order...)
 	memo[e] = out
+	for k, a := range e.aliases {
+		out.alias(k, a.expr, a.env.cloneChain(ps, memo))
+	}
 	return out
 }
 

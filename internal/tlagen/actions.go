@@ -3,6 +3,7 @@ package tlagen
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"strconv"
 	"strings"
@@ -17,6 +18,19 @@ type frame struct {
 	i        int
 	env      *env
 	boundary bool // the body of an inlined call: return stops here
+	top      bool // the action's own body, where defer is allowed
+}
+
+// kont says how the paths of a translation end.
+type kont struct {
+	node    ast.Node
+	end     func(en *env) string                // the statements ran out
+	ret     func(en *env, vals []string) string // a return statement
+	brk     func(en *env) string                // break, inside a loop
+	cont    func(en *env) string                // continue, inside a loop
+	pause   func(frames []frame, at ast.Stmt) string
+	globals bool // may change package variables
+	inline  bool // may inline calls of functions with effects
 }
 
 type actionCtx struct {
@@ -30,13 +44,62 @@ type actionCtx struct {
 func (g *gen) pauseID(s ast.Stmt) string { return "p" + strconv.Itoa(g.m.NodeIDs[s]) }
 
 func cloneFrames(frames []frame) []frame {
-	ps := &pathState{globals: append([]string{}, frames[0].env.ps.globals...)}
+	old := frames[0].env.ps
+	ps := &pathState{globals: append([]string{}, old.globals...), defers: append([]int{}, old.defers...)}
 	memo := map[*env]*env{}
 	out := make([]frame, len(frames))
 	for i, f := range frames {
-		out[i] = frame{stmts: f.stmts, i: f.i, env: f.env.cloneChain(ps, memo), boundary: f.boundary}
+		out[i] = f
+		out[i].env = f.env.cloneChain(ps, memo)
 	}
 	return out
+}
+
+// fork copies an environment chain for one branch of an if.
+func fork(en *env) *env {
+	ps := &pathState{globals: append([]string{}, en.ps.globals...), defers: append([]int{}, en.ps.defers...)}
+	return en.cloneChain(ps, map[*env]*env{})
+}
+
+func (g *gen) actionKont(ctx *actionCtx) *kont {
+	k := &kont{globals: true, inline: true, node: ctx.a.Decl}
+	k.end = func(en *env) string { return g.end(en, ctx, nil) }
+	k.ret = func(en *env, vals []string) string { return g.end(en, ctx, nil) }
+	k.pause = func(frames []frame, at ast.Stmt) string {
+		for _, f := range frames {
+			if f.boundary {
+				g.fail(at, "pausing inside a called function; call tla.Yield in the action itself")
+			}
+		}
+		ctx.pauses[at] = true
+		return g.end(frames[len(frames)-1].env, ctx, at)
+	}
+	return k
+}
+
+// valueKont is for a function that computes a value: a rule or a helper.
+func (g *gen) valueKont(fn *ast.FuncDecl) *kont {
+	return &kont{
+		node: fn,
+		end: func(*env) string {
+			g.fail(fn, "%s can end without returning a value", fn.Name.Name)
+			return ""
+		},
+		ret: func(en *env, vals []string) string {
+			if len(vals) == 1 {
+				return vals[0]
+			}
+			return "<<" + strings.Join(vals, ", ") + ">>"
+		},
+	}
+}
+
+// rule translates a function that takes nothing and returns a bool. With
+// step set, it is a rule about a step: variables mean their value after the
+// step, and tla.Old(e) their value before it.
+func (g *gen) rule(decl *ast.FuncDecl, step bool) string {
+	en := newEnv(g, step)
+	return g.translate([]frame{{stmts: decl.Body.List, env: en}}, g.valueKont(decl))
 }
 
 // action translates one action into its Start and Resume operators.
@@ -55,13 +118,14 @@ func (g *gen) action(ai int, a *model.Action) (start, resumes, argSet string, pa
 		params = append(params, p.Name)
 	}
 	ctx := &actionCtx{ai: ai, a: a, pauses: map[ast.Stmt]bool{}}
+	k := g.actionKont(ctx)
 
 	// Start: bind the parameters, run the body.
 	root := newEnv(g, false)
 	for i, p := range a.Params {
 		root.define(p.Name, fmt.Sprintf("args[%d]", i+1))
 	}
-	body := g.translate([]frame{{stmts: a.Decl.Body.List, env: root}}, ctx)
+	body := g.translate([]frame{{stmts: a.Decl.Body.List, env: root, top: true}}, k)
 	start = fmt.Sprintf("%s_Start(args) ==\n  /\\ %s\n  /\\ vars' # vars\n\n", name, indentBy(body, "     "))
 
 	// Resume: one branch per pause point found while translating.
@@ -84,7 +148,7 @@ func (g *gen) action(ai int, a *model.Action) (start, resumes, argSet string, pa
 		for _, l := range locals {
 			fmt.Fprintf(&bind, "LET %s == tasks[ti].locals[%s] IN\n", l.tla, tlaString(l.name))
 		}
-		cont := g.translate(frames, ctx)
+		cont := g.translate(frames, k)
 		branches = append(branches, fmt.Sprintf("(/\\ tasks[ti].pc = %s\n             /\\ %s%s)", tlaString(g.pauseID(next)),
 			indentBy(bind.String(), "                "), indentBy(cont, "                ")))
 	}
@@ -102,8 +166,8 @@ func indentBy(s, pad string) string { return strings.ReplaceAll(s, "\n", "\n"+pa
 type localBinding struct{ name, tla string }
 
 // resumeFrames rebuilds the blocks around a pause point: the statements
-// still to run in each enclosing block, and the locals in scope, which
-// are read back from the task's record.
+// still to run in each enclosing block, the locals in scope (read back from
+// the task's record) and the deferred unlocks.
 func (g *gen) resumeFrames(a *model.Action, p ast.Stmt) ([]frame, []localBinding) {
 	path := g.pathTo(a.Decl.Body.List, p)
 	if path == nil {
@@ -120,6 +184,12 @@ func (g *gen) resumeFrames(a *model.Action, p ast.Stmt) ([]frame, []localBinding
 	}
 	for _, prm := range a.Params {
 		bind(root, prm.Name)
+	}
+	for _, s := range path[0].stmts[:path[0].i] {
+		if d, ok := s.(*ast.DeferStmt); ok {
+			idx, _, _ := g.mutexCall(d.Call)
+			root.ps.defers = append(root.ps.defers, idx)
+		}
 	}
 	for depth, step := range path {
 		if depth > 0 {
@@ -139,7 +209,7 @@ func (g *gen) resumeFrames(a *model.Action, p ast.Stmt) ([]frame, []localBinding
 		if depth == len(path)-1 && !g.isYield(p) {
 			next = step.i // a mutex Lock runs again
 		}
-		frames = append(frames, frame{stmts: step.stmts, i: next, env: cur})
+		frames = append(frames, frame{stmts: step.stmts, i: next, env: cur, top: depth == 0})
 	}
 	return frames, locals
 }
@@ -225,7 +295,7 @@ func (g *gen) isYield(s ast.Stmt) bool {
 	return ok && g.m.IsTlaCall(call, "Yield")
 }
 
-// mutexOf returns the package variable index of a mu.Lock()/mu.Unlock()
+// mutexCall returns the package variable index of a mu.Lock()/mu.Unlock()
 // call's mutex, and the method name.
 func (g *gen) mutexCall(call *ast.CallExpr) (int, string, bool) {
 	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
@@ -255,20 +325,60 @@ func (g *gen) mutexCall(call *ast.CallExpr) (int, string, bool) {
 	return idx, s.Obj().Name(), true
 }
 
-// translate turns the remaining statements of a path into a TLA+ formula
-// that sets the next state, forking at every if.
-func (g *gen) translate(frames []frame, ctx *actionCtx) string {
+// applyAssignments translates an assignment statement into LETs and
+// records the new values in the environments.
+func (g *gen) applyAssignments(s ast.Stmt, en *env, k *kont) string {
+	var lets strings.Builder
+	type pending struct {
+		target ast.Expr
+		env    *env
+		name   string
+	}
+	var todo []pending
+	// Evaluate every right-hand side before assigning any.
+	g.assignments(s, en, func(target ast.Expr, tenv *env, value string) {
+		name := g.newName("v")
+		fmt.Fprintf(&lets, "LET %s == %s IN\n", name, value)
+		todo = append(todo, pending{target, tenv, name})
+	})
+	for _, p := range todo {
+		switch t := p.target.(type) {
+		case *defineTarget:
+			p.env.define(t.Name, p.name)
+		case *ast.Ident:
+			if p.env.isGlobal(t) {
+				if !k.globals {
+					g.fail(s, "a function that computes a value may only assign local variables")
+				}
+				v := g.m.Info.ObjectOf(t).(*types.Var)
+				p.env.ps.globals[g.m.VarIndex[v]] = p.name
+			} else {
+				p.env.set(t.Name, p.name)
+			}
+		}
+	}
+	return lets.String()
+}
+
+// translate turns the remaining statements of a path into TLA+, forking
+// at every if. How a path ends is up to k.
+func (g *gen) translate(frames []frame, k *kont) string {
+	var last *env
 	for {
 		if len(frames) == 0 {
-			return g.end(nil, ctx, nil)
+			return k.end(last)
 		}
 		top := &frames[len(frames)-1]
 		if top.i >= len(top.stmts) {
-			last := frames[len(frames)-1]
-			frames = frames[:len(frames)-1]
-			if len(frames) == 0 {
-				return g.end(last.env, ctx, nil)
+			last = top.env
+			if top.boundary { // an inlined call returns into its caller
+				frames = frames[:len(frames)-1]
+				if len(frames) > 0 {
+					last = frames[len(frames)-1].env
+				}
+				continue
 			}
+			frames = frames[:len(frames)-1]
 			continue
 		}
 		s := top.stmts[top.i]
@@ -277,59 +387,62 @@ func (g *gen) translate(frames []frame, ctx *actionCtx) string {
 		switch s := s.(type) {
 		case *ast.EmptyStmt:
 		case *ast.AssignStmt, *ast.IncDecStmt, *ast.DeclStmt:
-			var lets strings.Builder
-			// Evaluate every right-hand side before assigning any.
-			type pending struct {
-				target ast.Expr
-				name   string
+			return g.applyAssignments(s, en, k) + g.translate(frames, k)
+		case *ast.ReturnStmt:
+			inlined := false
+			for i := len(frames) - 1; i >= 0; i-- {
+				if frames[i].boundary {
+					inlined = true
+					if len(s.Results) > 0 {
+						g.fail(s, "returning a value from an inlined call")
+					}
+					frames = frames[:i]
+					break
+				}
 			}
-			var todo []pending
-			g.assignments(s, en, func(target ast.Expr, value string) {
-				name := g.newName("v")
-				fmt.Fprintf(&lets, "LET %s == %s IN\n", name, value)
-				todo = append(todo, pending{target, name})
-			})
-			for _, p := range todo {
-				switch t := p.target.(type) {
-				case *defineTarget:
-					en.define(t.Name, p.name)
-				case *ast.Ident:
-					if en.isGlobal(t) {
-						v := g.m.Info.ObjectOf(t).(*types.Var)
-						en.ps.globals[g.m.VarIndex[v]] = p.name
-					} else {
-						en.set(t.Name, p.name)
+			if inlined {
+				if len(frames) == 0 {
+					return k.end(en)
+				}
+				continue
+			}
+			var vals []string
+			if len(s.Results) == 1 {
+				if tup, ok := g.typeOf(s.Results[0]).(*types.Tuple); ok {
+					t := g.expr(s.Results[0], en)
+					for i := 0; i < tup.Len(); i++ {
+						vals = append(vals, fmt.Sprintf("(%s)[%d]", t, i+1))
 					}
 				}
 			}
-			return lets.String() + g.translate(frames, ctx)
-		case *ast.ReturnStmt:
-			if len(s.Results) > 0 {
-				g.fail(s, "returning a value from an inlined call")
-			}
-			for len(frames) > 0 {
-				f := frames[len(frames)-1]
-				frames = frames[:len(frames)-1]
-				if f.boundary {
-					break
-				}
-				if len(frames) == 0 {
-					return g.end(f.env, ctx, nil)
+			if vals == nil {
+				for _, r := range s.Results {
+					vals = append(vals, g.expr(r, en))
 				}
 			}
+			return k.ret(en, vals)
+		case *ast.BranchStmt:
+			switch {
+			case s.Label != nil:
+				g.fail(s, "labeled break and continue")
+			case s.Tok == token.BREAK && k.brk != nil:
+				return k.brk(en)
+			case s.Tok == token.CONTINUE && k.cont != nil:
+				return k.cont(en)
+			}
+			g.fail(s, "%s here", s.Tok)
 		case *ast.BlockStmt:
 			frames = append(frames, frame{stmts: s.List, env: en.child()})
 		case *ast.IfStmt:
-			inner := en.child()
-			var pre string
 			if s.Init != nil {
-				frames2 := append(frames, frame{stmts: []ast.Stmt{s.Init, &ast.IfStmt{If: s.If, Cond: s.Cond, Body: s.Body, Else: s.Else}}, env: inner})
-				return g.translate(frames2, ctx)
+				inner := en.child()
+				frames = append(frames, frame{stmts: []ast.Stmt{s.Init, &ast.IfStmt{If: s.If, Cond: s.Cond, Body: s.Body, Else: s.Else}}, env: inner})
+				continue
 			}
 			cond := g.expr(s.Cond, en)
 			thenFrames := cloneFrames(frames)
 			thenFrames = append(thenFrames, frame{stmts: s.Body.List, env: thenFrames[len(thenFrames)-1].env.child()})
-			thenPart := g.translate(thenFrames, ctx)
+			thenPart := g.translate(thenFrames, k)
 			elseFrames := cloneFrames(frames)
 			switch el := s.Else.(type) {
 			case *ast.BlockStmt:
@@ -337,39 +450,78 @@ func (g *gen) translate(frames []frame, ctx *actionCtx) string {
 			case *ast.IfStmt:
 				elseFrames = append(elseFrames, frame{stmts: []ast.Stmt{el}, env: elseFrames[len(elseFrames)-1].env.child()})
 			}
-			elsePart := g.translate(elseFrames, ctx)
-			_ = pre
+			elsePart := g.translate(elseFrames, k)
 			return "IF " + cond + "\nTHEN " + indentBy(thenPart, "     ") + "\nELSE " + indentBy(elsePart, "     ")
 		case *ast.SwitchStmt:
+			ast.Inspect(s.Body, func(n ast.Node) bool {
+				switch n := n.(type) {
+				case *ast.BranchStmt:
+					if n.Tok == token.BREAK || n.Tok == token.FALLTHROUGH {
+						g.fail(n, "%s inside a switch", n.Tok)
+					}
+				case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
+					return false
+				}
+				return true
+			})
 			frames = append(frames, frame{stmts: []ast.Stmt{switchToIf(s)}, env: en})
+		case *ast.ForStmt, *ast.RangeStmt:
+			pre, after := g.loop(s, en, k)
+			if after == nil {
+				return pre + g.translate(frames, k)
+			}
+			return pre + "IF " + after.cond + "\nTHEN " + indentBy(k.ret(en, after.vals), "     ") +
+				"\nELSE " + indentBy(g.translate(frames, k), "     ")
+		case *ast.DeferStmt:
+			idx, method, ok := g.mutexCall(s.Call)
+			if !ok || method != "Unlock" || !top.top || k.pause == nil {
+				g.fail(s, "defer, except defer mu.Unlock() in an action's own body")
+			}
+			en.ps.defers = append(en.ps.defers, idx)
 		case *ast.ExprStmt:
 			call, ok := ast.Unparen(s.X).(*ast.CallExpr)
 			if !ok {
 				g.fail(s, "this expression statement")
 			}
 			if g.m.IsTlaCall(call, "Yield") {
-				return g.pause(frames, s, ctx)
+				if k.pause == nil {
+					g.fail(s, "tla.Yield here (only an action's own statements may pause, not a loop or a helper)")
+				}
+				return k.pause(frames, s)
 			}
 			if g.m.IsTlaCall(call, "Assume") {
 				cond := g.expr(call.Args[0], en)
-				return "IF " + cond + "\nTHEN " + indentBy(g.translate(frames, ctx), "     ") + "\nELSE FALSE"
+				refuse := "FALSE"
+				if k.pause == nil {
+					refuse = `Assert(FALSE, "tla.Assume refused the call")`
+				}
+				return "IF " + cond + "\nTHEN " + indentBy(g.translate(frames, k), "     ") + "\nELSE " + refuse
 			}
 			if g.isPanic(call) {
+				if k.pause == nil && !k.globals {
+					return `Assert(FALSE, "panic")`
+				}
 				return "FALSE"
 			}
 			if idx, method, ok := g.mutexCall(call); ok {
+				if !k.globals {
+					g.fail(s, "a mutex in a function that computes a value")
+				}
 				held := en.ps.globals[idx]
 				switch method {
 				case "Lock":
+					if k.pause == nil {
+						g.fail(s, "mu.Lock() in a loop")
+					}
 					locked := cloneFrames(frames)
 					locked[0].env.ps.globals[idx] = "TRUE"
 					waiting := cloneFrames(frames)
 					waiting[len(waiting)-1].i-- // run the Lock again when resumed
-					return "IF ~" + held + "\nTHEN " + indentBy(g.translate(locked, ctx), "     ") +
-						"\nELSE " + indentBy(g.pause(waiting, s, ctx), "     ")
+					return "IF ~" + held + "\nTHEN " + indentBy(g.translate(locked, k), "     ") +
+						"\nELSE " + indentBy(k.pause(waiting, s), "     ")
 				case "Unlock":
 					en.ps.globals[idx] = "FALSE"
-					return "IF " + held + "\nTHEN " + indentBy(g.translate(frames, ctx), "     ") +
+					return "IF " + held + "\nTHEN " + indentBy(g.translate(frames, k), "     ") +
 						"\nELSE Assert(FALSE, \"fatal error: sync: unlock of unlocked mutex\")"
 				}
 				g.fail(s, "the mutex method %s", method)
@@ -377,15 +529,11 @@ func (g *gen) translate(frames []frame, ctx *actionCtx) string {
 			if g.isPrint(call) {
 				continue
 			}
-			if decl := g.userFunc(call); decl != nil {
-				frames = append(frames, g.inline(call, decl, en))
+			if decl, recv := g.userFunc(call); decl != nil && k.inline {
+				frames = append(frames, g.inline(call, decl, recv, en))
 				continue
 			}
 			g.fail(s, "this call as a statement")
-		case *ast.ForStmt, *ast.RangeStmt:
-			g.fail(s, "loops (the native engine checks them: drop --engine tlc)")
-		case *ast.DeferStmt:
-			g.fail(s, "defer (the native engine checks it: drop --engine tlc)")
 		default:
 			g.fail(s, "the statement %T", s)
 		}
@@ -405,56 +553,70 @@ func (g *gen) isPrint(call *ast.CallExpr) bool {
 	return ok && pkg.Imported().Path() == "fmt" && strings.HasPrefix(sel.Sel.Name, "Print")
 }
 
-func (g *gen) userFunc(call *ast.CallExpr) *ast.FuncDecl {
-	id, ok := ast.Unparen(call.Fun).(*ast.Ident)
-	if !ok {
-		return nil
+// userFunc finds the declaration a call runs, and its receiver expression
+// for a method call.
+func (g *gen) userFunc(call *ast.CallExpr) (*ast.FuncDecl, ast.Expr) {
+	switch f := ast.Unparen(call.Fun).(type) {
+	case *ast.Ident:
+		if fn, ok := g.m.Info.Uses[f].(*types.Func); ok {
+			return g.m.Funcs[fn], nil
+		}
+	case *ast.SelectorExpr:
+		if sel := g.m.Info.Selections[f]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 {
+			if fn, ok := sel.Obj().(*types.Func); ok && g.m.Funcs[fn] != nil {
+				return g.m.Funcs[fn], f.X
+			}
+		}
 	}
-	f, ok := g.m.Info.Uses[id].(*types.Func)
-	if !ok {
-		return nil
-	}
-	return g.m.Funcs[f]
+	return nil, nil
 }
 
-// inline starts the body of a called function as a new frame.
-func (g *gen) inline(call *ast.CallExpr, decl *ast.FuncDecl, en *env) frame {
+// inline starts the body of a called function as a new frame. A pointer
+// receiver becomes an alias of the receiver expression, so assignments
+// through it change the caller's variable.
+func (g *gen) inline(call *ast.CallExpr, decl *ast.FuncDecl, recv ast.Expr, en *env) frame {
 	sig := g.m.Info.Defs[decl.Name].Type().(*types.Signature)
 	if sig.Variadic() {
 		g.fail(call, "variadic functions")
 	}
 	callee := &env{g: g, locals: map[string]string{}, ps: en.ps}
-	var lets []ast.Stmt
-	_ = lets
+	if recv != nil && len(decl.Recv.List[0].Names) > 0 {
+		name := decl.Recv.List[0].Names[0].Name
+		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+			if _, recvIsPtr := g.typeOf(recv).Underlying().(*types.Pointer); recvIsPtr {
+				g.fail(call, "pointers")
+			}
+			callee.alias(name, recv, en)
+		} else {
+			callee.define(name, "("+g.expr(recv, en)+")")
+		}
+	}
 	for i, a := range call.Args {
 		callee.define(sig.Params().At(i).Name(), "("+g.expr(a, en)+")")
 	}
 	return frame{stmts: decl.Body.List, env: callee, boundary: true}
 }
 
-// pause ends a path at a tla.Yield or a mutex the call waits for.
-func (g *gen) pause(frames []frame, at ast.Stmt, ctx *actionCtx) string {
-	for _, f := range frames {
-		if f.boundary {
-			g.fail(at, "pausing inside a called function; call tla.Yield in the action itself")
-		}
-	}
-	ctx.pauses[at] = true
-	inner := frames[len(frames)-1].env
-	return g.end(inner, ctx, at)
-}
-
 // end writes the next state of a path: the package variables, and the task
 // list, where the call is either finished or paused at a statement.
 func (g *gen) end(en *env, ctx *actionCtx, pausedAt ast.Stmt) string {
-	var globals []string
+	globals := append([]string{}, g.globals...)
+	var asserts []string
 	if en != nil {
-		globals = en.ps.globals
-	} else {
-		globals = g.globals
+		globals = append([]string{}, en.ps.globals...)
+		if pausedAt == nil {
+			for i := len(en.ps.defers) - 1; i >= 0; i-- {
+				idx := en.ps.defers[i]
+				asserts = append(asserts, fmt.Sprintf("Assert(%s, \"fatal error: sync: unlock of unlocked mutex\")", globals[idx]))
+				globals[idx] = "FALSE"
+			}
+		}
 	}
 	var b strings.Builder
 	b.WriteString("(")
+	for _, a := range asserts {
+		fmt.Fprintf(&b, "/\\ %s\n ", a)
+	}
 	for i, name := range g.globals {
 		fmt.Fprintf(&b, "/\\ %s' = %s\n ", name, globals[i])
 	}

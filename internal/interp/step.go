@@ -201,8 +201,8 @@ func (in *Interp) declOf(v *model.Var) ast.Node {
 
 // Step is one transition out of a state.
 type Step struct {
-	Next  *State
-	Label string
+	Next   *State
+	Label  string
 	Key    string // the fairness key: the call, without the task number
 	Action int    // the action the step belongs to
 }

@@ -72,8 +72,8 @@ type Result struct {
 	Stutter   bool   // liveness: the behaviour ends by stuttering forever
 
 	Generated, Distinct, Queue, Depth int
-	InitStates                         int
-	Elapsed                            time.Duration
+	InitStates                        int
+	Elapsed                           time.Duration
 }
 
 type edge struct {
@@ -95,7 +95,6 @@ type Checker struct {
 	depth  []int32
 	seen   map[[16]byte]int32
 	edges  [][]edge
-	cut    []bool // states the constraint stopped at
 
 	generated int
 	initCount int
@@ -167,10 +166,29 @@ func (c *Checker) ruleError(err error, name string, i int32, step string) *Resul
 	return c.result(RuntimeError, name, fmt.Sprintf("Evaluating %s failed: %v", name, err), tr)
 }
 
-func (c *Checker) constraintsHold(i int32) (bool, *Result) {
+func (c *Checker) seenBefore(s *interp.State) bool {
+	_, ok := c.seen[c.fingerprint(s)]
+	return ok
+}
+
+// traceTo is the trace to a state not kept: its parent's trace and a step.
+func (c *Checker) traceTo(s *interp.State, parent int32, label string) []TraceStep {
+	var tr []TraceStep
+	if parent >= 0 {
+		tr = c.trace(parent)
+	}
+	return append(tr, TraceStep{Label: label, State: s})
+}
+
+// constraintsHoldIn evaluates the //tla:constraint functions in a state.
+func (c *Checker) constraintsHoldIn(s *interp.State, parent int32, label string) (bool, *Result) {
 	for _, r := range c.m.Constraints {
-		v, err := c.in.CallRule(r.Decl, c.states[i].Globals, nil)
-		if res := c.ruleError(err, r.Name, i, ""); res != nil {
+		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		if err != nil {
+			res := c.ruleError(err, r.Name, 0, "")
+			if res.Kind != Unsupported {
+				res.Trace = c.traceTo(s, parent, label)
+			}
 			return false, res
 		}
 		if b, ok := v.(bool); ok && !b {
@@ -178,6 +196,24 @@ func (c *Checker) constraintsHold(i int32) (bool, *Result) {
 		}
 	}
 	return true, nil
+}
+
+// checkRulesIn checks the invariants in a state the constraint rejected.
+func (c *Checker) checkRulesIn(s *interp.State, parent int32, label string) *Result {
+	for _, r := range c.m.Invariants {
+		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		if err != nil {
+			res := c.ruleError(err, r.Name, 0, "")
+			if res.Kind != Unsupported {
+				res.Trace = c.traceTo(s, parent, label)
+			}
+			return res
+		}
+		if b, ok := v.(bool); ok && !b {
+			return c.result(InvariantViolated, r.Name, fmt.Sprintf("Invariant %s is violated.", r.Name), c.traceTo(s, parent, label))
+		}
+	}
+	return nil
 }
 
 func (c *Checker) add(s *interp.State, parent int32, label string) (int32, bool) {
@@ -196,7 +232,6 @@ func (c *Checker) add(s *interp.State, parent int32, label string) (int32, bool)
 	}
 	c.depth = append(c.depth, d)
 	c.edges = append(c.edges, nil)
-	c.cut = append(c.cut, false)
 	return i, true
 }
 
@@ -236,6 +271,14 @@ func (c *Checker) run() *Result {
 	var queue []int32
 	for _, s := range inits {
 		c.generated++
+		if ok, res := c.constraintsHoldIn(s, -1, "Initial predicate"); res != nil {
+			return res
+		} else if !ok {
+			if res := c.checkRulesIn(s, -1, "Initial predicate"); res != nil {
+				return res
+			}
+			continue
+		}
 		i, isNew := c.add(s, -1, "Initial predicate")
 		if !isNew {
 			continue
@@ -248,14 +291,6 @@ func (c *Checker) run() *Result {
 	c.initCount = len(c.states)
 	for head := 0; head < len(queue); head++ {
 		i := queue[head]
-		ok, res := c.constraintsHold(i)
-		if res != nil {
-			return res
-		}
-		if !ok {
-			c.cut[i] = true
-			continue
-		}
 		s := c.states[i]
 		sfp := c.fingerprint(s)
 		enabled := 0
@@ -286,6 +321,20 @@ func (c *Checker) run() *Result {
 						return c.result(RuntimeError, r.Name, fmt.Sprintf("Evaluating %s failed: %v", r.Name, err), tr)
 					}
 					return c.result(StepRuleViolated, r.Name, fmt.Sprintf("Action property %s is violated.", r.Name), tr)
+				}
+			}
+			if len(c.m.Constraints) > 0 && !c.seenBefore(step.Next) {
+				// As in TLC, a state the constraint rejects is checked
+				// against the rules but neither kept nor explored.
+				ok, res := c.constraintsHoldIn(step.Next, i, step.Label)
+				if res != nil {
+					return res
+				}
+				if !ok {
+					if res := c.checkRulesIn(step.Next, i, step.Label); res != nil {
+						return res
+					}
+					return nil
 				}
 			}
 			j, isNew := c.add(step.Next, i, step.Label)
