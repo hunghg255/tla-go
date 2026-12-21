@@ -108,7 +108,7 @@ the whole state graph, with fairness; a counterexample ends in a loop
 - `bool`: both; ints: `-3..3` (`--int-range`); strings: `""`, `"a"`, `"b"` (`--strings`)
 - a named type with declared constants: those constants
 - structs and arrays: every combination of their fields and elements
-- slices and maps: up to `--max-len` elements (default 2); pointers to structs follow their struct
+- slices and maps: up to `--max-len` elements (default 2); pointers to structs: `nil` and a pointer to each struct value
 
 `tla-go --explain model.go` prints, as JSON, what is state, which functions
 are actions, rules and properties, how many argument lists each action gets,
