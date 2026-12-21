@@ -1,0 +1,106 @@
+# Parity with tla-py and tla-ts
+
+[tla-py](https://github.com/theexperiencecompany/tla-py) does for Python,
+and [tla-ts](https://github.com/aidenybai/tla-ts) for TypeScript, what
+tla-go does for Go. This page lists what carries over. Ticked items are
+done; unticked ones are the roadmap, most valuable first in each section.
+
+## Checking code
+
+- [x] State, actions and rules read from plain code; an early return means
+      the action isn't allowed (it is not a step)
+- [x] Values per type: bools, small ints, floats, strings, named constants
+      (Go's enums), structs, arrays, slices, maps, pointers to structs;
+      `//tla:values` for exact values (tla-py's `Literal`)
+- [x] Start from every value of a variable (`//tla:any`, tla-py's typed
+      variable without a value)
+- [x] Runtime errors fail a check; `--strict-panics` / `--crashes` fail on
+      the model's own panics too; `//tla:expected` and `--expect` declare
+      the designed ones (tla-py's `@tla.expected`, `--expect`)
+- [x] Deadlock checking (`--check-deadlock`)
+- [x] Say which functions are checked and why not (`--explain`)
+- [x] Methods, value and pointer receivers, aliasing through pointers and
+      maps, `func init`
+- [x] Concurrency: `tla.Yield` (tla-py's `await`), `sync.Mutex`,
+      `--max-tasks`, `//tla:max_calls` (tla-py's `@tla.max_calls`)
+- [x] Every counterexample replayed on the compiled code (tla-py's replay
+      on the real Python)
+- [x] `--replay SCHEDULE` and a `Replay it:` line on every safety violation
+- [ ] **Check code in other packages unchanged.** A model that imports
+      your package and calls its functions, as tla-py imports app code and
+      tla-ts checks `[name].tla.ts` models. Today the function is copied
+      into the model. Plan: load the module with `golang.org/x/tools/go/packages`
+      and run imported functions in the interpreter, with their package
+      variables as state.
+- [ ] **Goroutines, channels, `select`, `sync.WaitGroup`, `sync.RWMutex`,
+      `sync.Cond`** inside a step, scheduled by tla-go (tla-py runs
+      `create_task`, `gather`, `TaskGroup`, `Queue`, `Event` on an event
+      loop it controls). Plan: tasks spawned by `go` join `tasks`;
+      channel operations are pause points.
+- [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
+      `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
+      declared interface value may pause and fail before or after it runs.
+      Natural in Go through interfaces.
+- [ ] **Logical time** (tla-py's `tla.clock`, `--max-clock-steps`,
+      deterministic `time.Now`, `rand`, `uuid`): `time.Now`, `time.After`,
+      `context.WithTimeout` on a clock tla-go moves.
+- [ ] Closures and function values, interfaces other than `error`, type
+      switches and assertions, generics.
+- [ ] Checks: an exported `func() error` as a rule that must return nil
+      (tla-py's checks that only have to run).
+
+## Properties
+
+- [x] `//tla:always` with `tla.Old` (tla-py's `@tla.always`, tla-ts's
+      `@always`)
+- [x] `//tla:eventually`, `always_eventually`, `eventually_always`,
+      `leads_to`
+- [x] Fairness: `//tla:fair`, `//tla:strong_fair`, per argument list
+- [x] State constraints, with TLC's semantics (a cut state is checked but
+      neither kept nor explored)
+
+## TLC and TLA+ specs
+
+- [x] Translate the model to TLA+ and check it with TLC (`--engine tlc`),
+      cross-checking the verdict, the rule, the state count and the trace
+      length against the native engine; `--no-cross-check`
+- [x] Pinned TLC v1.8.0, downloaded and SHA-256 checked, or
+      `TLA2TOOLS_JAR`
+- [x] Check a plain `Spec.tla` with its `Spec.cfg`; TLC's options pass
+      through; several files and globs in one run
+- [x] TLC's options on a Go model: passed on, or refused with the reason
+- [x] `--frame`, `--emit-tla`
+- [ ] Translate more of Go: floats, pointers, `defer` in general,
+      `tla.Yield` inside loops and helpers, errors and the `strings`/`fmt`
+      functions (tla-py ships a `PyLib.tla` runtime for these).
+- [ ] Keep TLC's output between runs, keyed by a hash of the module and
+      options (tla-py's `TLA_PY_TLC_CACHE`), and race a parallel TLC
+      (`TLA_PY_WORKERS`).
+- [ ] `-simulate` on a Go model, with the trace still replayed.
+- [ ] TLC as the default engine. tla-go defaults to `native` so that Go
+      developers need no Java; tla-py defaults to TLC.
+
+## Proofs, API and tooling
+
+- [x] Go API: `tlago.Check`, `tlago.Run`, `tlago.TLA` (tla-py's
+      `compile`/`check`, tla-ts's API)
+- [x] Docs for people (`docs/`) and for language models (`docs/llms.txt`),
+      agent skills (`skills/tla-go`, `skills/finding-bugs`), prompts
+      ([Coding agents](coding-agents.md))
+- [x] CI: `go vet`, `gofmt`, tests, and TLC agreement on every model
+- [ ] Prove TLA+ modules with TLAPM (`tla-go tlapm Module.tla`; tla-py and
+      tla-ts both have it). Low value for Go users; wrap a pinned TLAPM
+      if asked.
+- [ ] `parse_module`, `parse_config`, `format_value` in the API (they need
+      a TLA+ parser in Go, or SANY through Java).
+- [ ] A GitHub Action that checks a pull request's models on its base and
+      head and comments with what changed (tla-ts's `action.yml`).
+- [ ] A statechart of the checked states (tla-ts's `statechart.ts`
+      skill): `--dump-graph` to DOT or Mermaid.
+- [ ] Releases: tagged versions, a CHANGELOG, a Docker image, a LICENSE
+      (to be chosen by the owner), a docs site, a catalogue of bugs found
+      in real Go packages (tla-py's `bugs/`).
+
+Out of scope: a browser playground (tla-ts runs in the browser), and
+TLA+-level features of tla-ts that re-implement TLC (tla-go uses TLC
+itself).

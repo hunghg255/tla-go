@@ -426,6 +426,12 @@ func explain(files []string, stdout, stderr io.Writer) int {
 			case model.StrongFair:
 				detail += ", strongly fair"
 			}
+			if a.MaxCalls > 0 {
+				detail += fmt.Sprintf(", at most %d calls", a.MaxCalls)
+			}
+			if len(a.Expected) > 0 {
+				detail += ", may panic with " + strings.Join(a.Expected, ", ")
+			}
 			r.Functions = append(r.Functions, fn{a.Name, "action", detail})
 		}
 		for _, x := range m.Invariants {

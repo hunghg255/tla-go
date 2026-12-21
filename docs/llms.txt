@@ -1,0 +1,98 @@
+# tla-go
+
+> Model checking for Go. tla-go takes a plain Go file (a model), calls every exported action with every argument value, in every order, pausing calls at tla.Yield() so others can interleave, and checks the model's rules in every reachable state. It prints the shortest sequence of calls that breaks a rule, replays that sequence on the real compiled Go code to confirm it, and prints a "Replay it:" schedule. With --engine tlc it also translates the model to TLA+, checks it with TLC (the TLA+ model checker) and cross-checks the two verdicts. It is the Go counterpart of tla-py (Python) and tla-ts (TypeScript).
+
+Install: `go install github.com/hunghg255/tla-go/cmd/tla-go@latest` (Go 1.22+). Models import `github.com/hunghg255/tla-go/tla`. Command: `tla-go model.go`. The default engine needs no Java; `--engine tlc` needs Java 11+ (TLC v1.8.0 is downloaded and checksum-verified, or set TLA2TOOLS_JAR).
+
+## Writing a model
+
+A model is a Go package (one file, several files, or a directory):
+
+- **State**: package-level `var`s. Initializers (then `func init()`) give the first state. `//tla:any` on a var without initializer starts once from every value of its type.
+- **Actions**: exported functions with no results. Each is called with every argument value from every state. A call that changes nothing (an early `return`) is not a step: that is how you say when an action is allowed. `tla.Assume(cond)` refuses a call. A `panic` the model raises refuses the call (with `--strict-panics`/`--crashes` it is a bug, unless the action has `//tla:expected ErrX` or the run has `--expect ErrX`). A Go runtime error (index out of range, nil map write, nil dereference, divide by zero) always fails the check.
+- **Rules (invariants)**: exported `func() bool`. Checked in every state.
+- **Helpers**: unexported functions, methods, functions returning values.
+- **Concurrency**: `tla.Yield()` as a statement of an action marks where the call pauses and other calls may start or resume (`--max-tasks`, default 2 in flight). A package-level `sync.Mutex` (or mutex field) blocks as in Go; `defer mu.Unlock()` works. `//tla:max_calls N` lets an action start at most N times.
+- **Directives** (doc comment above the declaration): `//tla:values p v1, v2` exact values for parameter p; `//tla:fair`, `//tla:strong_fair` on actions; `//tla:eventually`, `//tla:always_eventually`, `//tla:eventually_always`, `//tla:leads_to Other` on bool functions (properties about the future); `//tla:always` (a rule about each step; `tla.Old(x)` is x before the step); `//tla:constraint` (states where it is false are checked but not explored); `//tla:ignore`.
+
+Values tried: bool both; integers -3..3 (`--int-range A..B`); floats -1, 0, 0.5, 1; strings "", "a", "b" (`--strings`); a named type with declared constants exactly those constants; structs/arrays every combination; slices nil and up to `--max-len` (default 2) elements; maps up to `--max-len` keys; pointers to structs nil and each struct. A pass holds only for these values. Keep the state finite: cap counters, or the search stops at `--max-states` (exit 2).
+
+```go
+package bank
+
+type Account string
+
+const (
+	Alice Account = "alice"
+	Bob   Account = "bob"
+)
+
+var balances = map[Account]int{Alice: 2, Bob: 2}
+
+func Transfer(source, target Account, amount int) {
+	if balances[source] < amount {
+		return
+	}
+	balances[source] -= amount
+	balances[target] += amount
+}
+
+func NoOverdraft() bool {
+	return balances[Alice] >= 0 && balances[Bob] >= 0
+}
+```
+
+`tla-go bank.go` finds `Transfer("alice", "bob", -3)` (negative amount) and exits 12.
+
+```go
+package lostupdate
+
+import "github.com/hunghg255/tla-go/tla"
+
+var count, finished int
+
+//tla:max_calls 2
+func Increment() {
+	seen := count
+	tla.Yield() // another request can run here
+	count = seen + 1
+	finished++
+}
+
+func CountsEveryIncrement() bool { return count == finished }
+```
+
+Go that runs natively: ints (wrapping), floats, bools, strings, structs, arrays, slices (compacted between steps: capacity is not state; empty == nil), maps (iterated in key order), pointers to structs, methods, if/for/range/switch/labels/defer, errors.New/Is/Unwrap, fmt.Sprintf/Errorf(%w), common strings/strconv/slices/sort functions, sync.Mutex, func init. Not yet: go statements, channels, select, closures/function values, interfaces other than error, type switches/assertions, generics, imports of your own packages (copy the function under check into the model), time, math/rand. The TLA+ translator (--engine tlc) takes less: no floats, pointers (except method receivers), general defer, tla.Yield inside loops or helpers, errors, strings/fmt functions, func init, int overflow.
+
+## Reading a result
+
+A violation prints the rule (`Error: Invariant X is violated.`, `Action property`, `Temporal property`, `A call panicked`, `A call failed with a Go runtime error`, `Deadlock reached.`), then numbered states `State n: <Call(args) [task k]>` (`resumes` = carried on after a pause) with every variable after that step, and lines in parentheses for calls in flight. A liveness counterexample ends with `Back to state k` (a loop) or `Stuttering` (nothing happens again). A crash ends with `Then <Call> fails.` Then: `Replay it: tla-go model.go --replay '<schedule>'` and `Replayed on the compiled Go code: it reaches the same states.`
+
+A schedule is `init K; Call(args); resume N; ...`. `--replay` runs only those steps; steps the (fixed) code no longer takes are skipped and noted. Use it to confirm a fix, then run the full check.
+
+Prove every check can fail before trusting a pass: break the code once and see tla-go report it.
+
+## Command line
+
+`tla-go [options] FILE...` (a .go file or directory is a model; anything else is a TLA+ spec checked with its .cfg; quoted globs work). Options: `--max-states N`, `--max-tasks N`, `--check-deadlock`, `--strict-panics`/`--crashes`, `--expect ErrX`, `--int-range A..B`, `--strings a,b`, `--max-len N`, `--engine native|tlc`, `--no-cross-check`, `--replay SCHEDULE`, `--no-replay`, `--emit-tla DIR`, `--frame`, `--explain` (JSON: what is checked and why not). TLC options pass through to specs, and to Go models with --engine tlc where they keep the cross-check meaningful.
+
+Exit codes: 0 pass; 1 bad command line; 2 search incomplete (--max-states); 3 Go tla-go can't run or translate; 4 TLC, the native engine or the compiled code disagree (a tla-go bug); 5 TLC couldn't run; 11 deadlock; 12 rule broken or crash; 13 property about the future broken.
+
+## Go API
+
+`tlago.Check(paths, tlago.Options{...}) (*tlago.Result, error)`, `tlago.Run(paths, schedule, opts)`, `tlago.TLA(paths, opts) (module, config, err)`. Result has Status (pass, invariant-violation, step-rule-violation, runtime-error, panic, deadlock, property-violation, max-states, unsupported), Rule, Message, Trace []Step{Action, Label, State map[string]string, Tasks}, LoopTo, Stutter, Failed, Schedule, ExitCode, Generated, Distinct, Depth.
+
+## Docs
+
+- [Quickstart](https://github.com/hunghg255/tla-go/blob/HEAD/docs/quickstart.md)
+- [Writing models](https://github.com/hunghg255/tla-go/blob/HEAD/docs/models.md)
+- [Properties](https://github.com/hunghg255/tla-go/blob/HEAD/docs/properties.md)
+- [Concurrency and the real code](https://github.com/hunghg255/tla-go/blob/HEAD/docs/concurrency.md)
+- [Go support](https://github.com/hunghg255/tla-go/blob/HEAD/docs/go-support.md)
+- [Finding bugs](https://github.com/hunghg255/tla-go/blob/HEAD/docs/finding-bugs.md): the method for scanning a codebase, alone or with agents
+- [Coding agents](https://github.com/hunghg255/tla-go/blob/HEAD/docs/coding-agents.md): prompts and skills
+- [CLI reference](https://github.com/hunghg255/tla-go/blob/HEAD/docs/cli.md)
+- [Go API](https://github.com/hunghg255/tla-go/blob/HEAD/docs/api.md)
+- [How it works](https://github.com/hunghg255/tla-go/blob/HEAD/docs/how-it-works.md)
+- [Parity with tla-py and tla-ts](https://github.com/hunghg255/tla-go/blob/HEAD/docs/parity.md)
+- [Source](https://github.com/hunghg255/tla-go)
