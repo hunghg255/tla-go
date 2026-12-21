@@ -62,7 +62,7 @@ func Increment() {
 func CountsEveryIncrement() bool { return count == finished }
 ```
 
-Go that runs natively: ints (wrapping), floats, bools, strings, structs, arrays, slices (compacted between steps: capacity is not state; empty == nil), maps (iterated in key order), pointers to structs, methods, if/for/range/switch/labels/defer, errors.New/Is/Unwrap, fmt.Sprintf/Errorf(%w), common strings/strconv/slices/sort functions, sync.Mutex, func init. Not yet: go statements, channels, select, closures/function values, interfaces other than error, type switches/assertions, generics, imports of your own packages (copy the function under check into the model), time, math/rand. The TLA+ translator (--engine tlc) takes less: no floats, pointers (except method receivers), general defer, tla.Yield inside loops or helpers, errors, strings/fmt functions, func init, int overflow.
+Go that runs natively: ints (wrapping), floats, bools, strings, structs, arrays, slices (compacted between steps: capacity is not state; empty == nil), maps (iterated in key order), pointers to structs, methods, if/for/range/switch/labels/defer, errors.New/Is/Unwrap, fmt.Sprintf/Errorf(%w), common strings/strconv/slices/sort functions (strings.Cut, LastIndex, IndexByte too), sync.Mutex, func init. Not yet: go statements, channels, select, closures/function values, interfaces other than error, type switches/assertions, generics, imports of your own packages (copy the function under check into the model), time, math/rand. The TLA+ translator (--engine tlc) takes less: no floats, pointers (except method receivers), general defer, tla.Yield inside loops or helpers, errors, strings/fmt functions, func init, int overflow.
 
 ## Reading a result
 
@@ -90,6 +90,7 @@ Exit codes: 0 pass; 1 bad command line; 2 search incomplete (--max-states); 3 Go
 - [Concurrency and the real code](https://github.com/hunghg255/tla-go/blob/HEAD/docs/concurrency.md)
 - [Go support](https://github.com/hunghg255/tla-go/blob/HEAD/docs/go-support.md)
 - [Finding bugs](https://github.com/hunghg255/tla-go/blob/HEAD/docs/finding-bugs.md): the method for scanning a codebase, alone or with agents
+- [Checking real code](https://github.com/hunghg255/tla-go/blob/HEAD/docs/real-code.md): path.Clean, x/mod/semver and sony/gobreaker checked; check pure functions with //tla:any inputs, not an action (N inputs as an action make N² transitions)
 - [Coding agents](https://github.com/hunghg255/tla-go/blob/HEAD/docs/coding-agents.md): prompts and skills
 - [CLI reference](https://github.com/hunghg255/tla-go/blob/HEAD/docs/cli.md)
 - [Go API](https://github.com/hunghg255/tla-go/blob/HEAD/docs/api.md)

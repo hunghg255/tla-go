@@ -43,9 +43,11 @@ done; unticked ones are the roadmap, most valuable first in each section.
       Natural in Go through interfaces.
 - [ ] **Logical time** (tla-py's `tla.clock`, `--max-clock-steps`,
       deterministic `time.Now`, `rand`, `uuid`): `time.Now`, `time.After`,
-      `context.WithTimeout` on a clock tla-go moves.
+      `context.WithTimeout` on a clock tla-go moves. Checking gobreaker
+      ([real-code.md](real-code.md)) needed `time.Time` rewritten by hand.
 - [ ] Closures and function values, interfaces other than `error`, type
-      switches and assertions, generics.
+      switches and assertions, generics. Function values come first: real
+      code passes them (`slices.SortFunc`, callbacks in a settings struct).
 - [ ] Checks: an exported `func() error` as a rule that must return nil
       (tla-py's checks that only have to run).
 

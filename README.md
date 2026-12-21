@@ -87,6 +87,7 @@ Replayed on the compiled Go code: it reaches the same states.
 - [Go API](docs/api.md): `tlago.Check`, `tlago.Run`, `tlago.TLA`
 - [How it works](docs/how-it-works.md)
 - [Finding bugs](docs/finding-bugs.md): a method for scanning a codebase, alone or with agents
+- [Checking real code](docs/real-code.md): `path.Clean`, `x/mod/semver`, `sony/gobreaker`
 - [Coding agents](docs/coding-agents.md): prompts, [`llms.txt`](docs/llms.txt), and skills in [`skills/`](skills)
 - [Parity with tla-py and tla-ts](docs/parity.md): what is done and the roadmap
 

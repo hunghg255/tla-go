@@ -101,6 +101,13 @@ states. P1 (no crash) needs no rule: a Go runtime error always fails the
 check, and `--crashes` reports the function's own panics too (declare the
 documented ones with `//tla:expected ErrX`).
 
+`Run` can run again from every state, so N inputs make N² transitions.
+That is fine for a few hundred inputs. For thousands, make the input a
+`//tla:any` state variable instead (`//tla:any` then `var chars []Char`, and
+the rules compute the result from it). Then each input is one initial
+state and nothing runs twice: 19608 version strings take a second instead
+of hours ([real-code.md](real-code.md)).
+
 ### Inputs worth trying
 
 | Kind | Values |

@@ -560,6 +560,21 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		return strings.HasSuffix(s(0), s(1))
 	case "strings.Index":
 		return int64(strings.Index(s(0), s(1)))
+	case "strings.LastIndex":
+		return int64(strings.LastIndex(s(0), s(1)))
+	case "strings.IndexByte":
+		return int64(strings.IndexByte(s(0), byte(a[1].(int64))))
+	case "strings.LastIndexByte":
+		return int64(strings.LastIndexByte(s(0), byte(a[1].(int64))))
+	case "strings.ContainsRune":
+		return strings.ContainsRune(s(0), rune(a[1].(int64)))
+	case "strings.ContainsAny":
+		return strings.ContainsAny(s(0), s(1))
+	case "strings.Compare":
+		return int64(strings.Compare(s(0), s(1)))
+	case "strings.Cut":
+		before, after, found := strings.Cut(s(0), s(1))
+		return Tuple{before, after, found}
 	case "strings.ToUpper":
 		return strings.ToUpper(s(0))
 	case "strings.ToLower":
