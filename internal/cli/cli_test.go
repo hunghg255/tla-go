@@ -144,7 +144,10 @@ func TestExplain(t *testing.T) {
 }
 
 func TestBadOptions(t *testing.T) {
-	for _, args := range [][]string{{}, {"--max-states"}, {"--engine", "jvm", "x.go"}, {"--int-range", "3..1", "x.go"}} {
+	bank := filepath.Join("..", "..", "examples", "bank", "bank.go")
+	for _, args := range [][]string{{}, {"--max-states"}, {"--engine", "jvm", "x.go"}, {"--int-range", "3..1", "x.go"},
+		{"-workers", "2", bank}, {"--engine", "tlc", "-continue", bank}, {"--expect", "ErrNope", bank},
+		{"--replay", "Deposit(1)", bank}} {
 		if _, code := run(args...); code != 1 {
 			t.Errorf("%v: exit %d, want 1", args, code)
 		}
@@ -161,5 +164,26 @@ func TestIntRange(t *testing.T) {
 	}
 	if !strings.Contains(out, "5 distinct states") {
 		t.Errorf("want 5 distinct states:\n%s", out)
+	}
+}
+
+func TestReplaySchedule(t *testing.T) {
+	path := filepath.Join("..", "..", "examples", "lostupdate", "lostupdate.go")
+	out, code := run("--no-replay", path)
+	if code != 12 || !strings.Contains(out, "--replay 'Increment(); Increment(); resume 1; resume 2'") {
+		t.Fatalf("exit %d, want 12 and a Replay it line:\n%s", code, out)
+	}
+	out, code = run("--no-replay", "--replay", "Increment(); Increment(); resume 1; resume 2", path)
+	if code != 12 || !strings.Contains(out, "State 5: <Increment() resumes [task 2]>") {
+		t.Errorf("the schedule: exit %d, want 12:\n%s", code, out)
+	}
+	out, code = run("--no-replay", "--replay", "Increment(); resume 1; resume 2", path)
+	if code != 0 || !strings.Contains(out, "Step 3 of the schedule (resume 2) is skipped") {
+		t.Errorf("a schedule that no longer fits: exit %d, want 0 and a skipped step:\n%s", code, out)
+	}
+	bank := filepath.Join("..", "..", "examples", "bank", "bank.go")
+	out, code = run("--no-replay", "--replay", `Transfer("alice", "bob", -9)`, bank)
+	if code != 12 || !strings.Contains(out, `"bob": -7`) {
+		t.Errorf("a call outside the domain: exit %d, want 12:\n%s", code, out)
 	}
 }

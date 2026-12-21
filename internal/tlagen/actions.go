@@ -126,7 +126,17 @@ func (g *gen) action(ai int, a *model.Action) (start, resumes, argSet string, pa
 		root.define(p.Name, fmt.Sprintf("args[%d]", i+1))
 	}
 	body := g.translate([]frame{{stmts: a.Decl.Body.List, env: root, top: true}}, k)
-	start = fmt.Sprintf("%s_Start(args) ==\n  /\\ %s\n  /\\ vars' # vars\n\n", name, indentBy(body, "     "))
+	guard, count, keep := "", "", ""
+	if a.MaxCalls > 0 {
+		guard = fmt.Sprintf("  /\\ calls.%s < %d\n", name, a.MaxCalls)
+		count = fmt.Sprintf("  /\\ calls' = IF core' = core THEN calls ELSE [calls EXCEPT !.%s = @ + 1]\n", name)
+	} else if g.hasMaxCalls() {
+		count = "  /\\ UNCHANGED calls\n"
+	}
+	if g.hasMaxCalls() {
+		keep = "  /\\ UNCHANGED calls\n"
+	}
+	start = fmt.Sprintf("%s_Start(args) ==\n%s  /\\ %s\n%s  /\\ vars' # vars\n\n", name, guard, indentBy(body, "     "), count)
 
 	// Resume: one branch per pause point found while translating.
 	ctx.resume = true
@@ -155,8 +165,8 @@ func (g *gen) action(ai int, a *model.Action) (start, resumes, argSet string, pa
 	if len(branches) == 0 {
 		resumes = fmt.Sprintf("%s_Resume(args) == FALSE\n\n", name)
 	} else {
-		resumes = fmt.Sprintf("%s_Resume(args) ==\n  /\\ \\E ti \\in 1..Len(tasks) :\n     /\\ tasks[ti].act = %s\n     /\\ tasks[ti].args = args\n     /\\ \\/ %s\n  /\\ vars' # vars\n\n",
-			name, tlaString(a.Name), strings.Join(branches, "\n        \\/ "))
+		resumes = fmt.Sprintf("%s_Resume(args) ==\n  /\\ \\E ti \\in 1..Len(tasks) :\n     /\\ tasks[ti].act = %s\n     /\\ tasks[ti].args = args\n     /\\ \\/ %s\n%s  /\\ vars' # vars\n\n",
+			name, tlaString(a.Name), strings.Join(branches, "\n        \\/ "), keep)
 	}
 	return
 }

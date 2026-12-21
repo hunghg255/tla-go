@@ -1,7 +1,9 @@
 package interp
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/types"
 	"strconv"
@@ -151,6 +153,26 @@ func (in *Interp) ArgCombos(a *model.Action) (out [][]Value, err error) {
 	return combos, nil
 }
 
+// ConstArgs evaluates Go constant expressions as the arguments of a, for
+// a call that --replay names outside the values a check tries.
+func (in *Interp) ConstArgs(a *model.Action, srcs []string) (out []Value, err error) {
+	defer catch(&err)
+	if len(srcs) != len(a.Params) {
+		return nil, fmt.Errorf("%s takes %d arguments, not %d", a.Name, len(a.Params), len(srcs))
+	}
+	for i, p := range a.Params {
+		tv, err := types.Eval(in.m.Fset, in.m.Pkg, a.Decl.Pos(), srcs[i])
+		if err != nil {
+			return nil, fmt.Errorf("argument %d: %v", i+1, err)
+		}
+		if tv.Value == nil {
+			return nil, fmt.Errorf("argument %d: %s is not a constant", i+1, srcs[i])
+		}
+		out = append(out, in.constValue(types.TypeAndValue{Type: p.Type, Value: tv.Value}))
+	}
+	return out, nil
+}
+
 // InitStates builds every initial state.
 func (in *Interp) InitStates() (out []*State, err error) {
 	defer catch(&err)
@@ -164,6 +186,11 @@ func (in *Interp) InitStates() (out []*State, err error) {
 	}
 	for _, combo := range combos {
 		s := &State{Globals: make([]Value, len(in.m.Vars))}
+		for _, a := range in.m.Actions {
+			if a.MaxCalls > 0 {
+				s.Calls = make([]int, len(in.m.Actions))
+			}
+		}
 		for i, v := range in.m.Vars {
 			s.Globals[i] = in.Zero(v.Obj.Type(), in.declOf(v))
 		}
@@ -242,12 +269,18 @@ func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err err
 	in.old = nil
 	in.steps = 0
 	a := in.m.Actions[action]
+	if a.MaxCalls > 0 && s.Calls[action] >= a.MaxCalls {
+		return nil, ErrNotEnabled
+	}
 	c := &cloner{memo: map[any]any{}}
 	t := in.newCallTask(a.Decl, nil, c.values(args), a.Decl)
 	t.Action = action
 	t.Args = args
 	label := in.CallLabel(action, args)
 	st, _ := in.run(t, false)
+	if a.MaxCalls > 0 && (st != statusDone || !bytes.Equal(in.Encode(next), in.Encode(s))) {
+		next.Calls[action]++ // only a call that is a step counts
+	}
 	if st == statusDone {
 		return &Step{Next: next, Label: label, Key: label, Action: action, Call: &Call{Action: action, Args: args}}, nil
 	}

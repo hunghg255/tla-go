@@ -17,10 +17,11 @@ import (
 
 // Options of a check.
 type Options struct {
-	MaxStates     int  // stop after this many distinct states (default 1,000,000)
-	MaxTasks      int  // calls in flight at once (default 2)
-	CheckDeadlock bool // fail on a state where no action changes anything
-	StrictPanics  bool // fail on panics the model raises itself
+	MaxStates     int      // stop after this many distinct states (default 1,000,000)
+	MaxTasks      int      // calls in flight at once (default 2)
+	CheckDeadlock bool     // fail on a state where no action changes anything
+	StrictPanics  bool     // fail on panics the model raises itself
+	Expect        []string // error variables any action's panic may carry, even with StrictPanics
 	Interp        interp.Options
 }
 
@@ -75,6 +76,7 @@ type Result struct {
 
 	FailedCall  *interp.Call // the call that crashed after the last state
 	FailedLabel string
+	Notes       []string // --replay: the steps it skipped
 
 	Generated, Distinct, Queue, Depth int
 	InitStates                        int
@@ -107,6 +109,7 @@ type Checker struct {
 	rank      func(int32) int32 // liveness: how far a state is from the start
 
 	pendingCall *interp.Call // the call of the step being added
+	notes       []string     // --replay: steps skipped
 }
 
 // New prepares a check.
@@ -303,12 +306,13 @@ func (c *Checker) run() *Result {
 		s := c.states[i]
 		sfp := c.fingerprint(s)
 		enabled := 0
+		curAction := 0
 		try := func(step *interp.Step, err error) *Result {
 			if errors.Is(err, interp.ErrNotEnabled) {
 				return nil
 			}
 			if err != nil {
-				return c.stepError(i, err)
+				return c.stepError(i, err, curAction)
 			}
 			if len(step.Next.Tasks) > c.opts.MaxTasks {
 				return nil
@@ -373,6 +377,7 @@ func (c *Checker) run() *Result {
 			return res
 		}
 		for a := range c.m.Actions {
+			curAction = a
 			for _, args := range combos[a] {
 				if res := try(c.in.Start(s, a, args)); res != nil {
 					return failed(res, &interp.Call{Action: a, Args: args})
@@ -380,6 +385,7 @@ func (c *Checker) run() *Result {
 			}
 		}
 		for t, task := range s.Tasks {
+			curAction = task.Action
 			if res := try(c.in.Resume(s, t)); res != nil {
 				return failed(res, &interp.Call{Action: task.Action, Args: task.Args, TaskID: task.ID, Resume: true})
 			}
@@ -397,19 +403,35 @@ func (c *Checker) run() *Result {
 	return res
 }
 
-func (c *Checker) stepError(i int32, err error) *Result {
+func (c *Checker) stepError(i int32, err error, action int) *Result {
 	var unsupported *interp.Unsupported
 	if errors.As(err, &unsupported) {
 		return c.result(Unsupported, "", err.Error(), nil)
 	}
 	var refusal *interp.Refusal
 	if errors.As(err, &refusal) {
-		if !c.opts.StrictPanics {
+		if !c.opts.StrictPanics || c.expected(c.states[i], refusal, action) {
 			return nil
 		}
 		return c.result(Panicked, "", "A call panicked: "+err.Error(), c.trace(i))
 	}
 	return c.result(RuntimeError, "", "A call failed with a Go runtime error: "+err.Error(), c.trace(i))
+}
+
+// expected reports whether a panic carries an error the action, or
+// --expect, declares: such a panic refuses the call even with
+// --strict-panics.
+func (c *Checker) expected(s *interp.State, r *interp.Refusal, action int) bool {
+	if r.Value == nil {
+		return true // tla.Assume
+	}
+	names := append(append([]string{}, c.opts.Expect...), c.m.Actions[action].Expected...)
+	for _, n := range names {
+		if idx := c.m.VarNamed(n); idx >= 0 && interp.ErrorIs(r.Value, s.Globals[idx]) {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- printing ----
@@ -424,6 +446,8 @@ func Print(w io.Writer, m *model.Model, in *interp.Interp, res *Result) {
 	if len(res.Trace) > 0 {
 		if res.Kind == PropertyViolated {
 			fmt.Fprintln(w, "Error: The following behavior constitutes a counter-example:")
+		} else if res.Kind == Pass {
+			fmt.Fprintln(w, "The behavior is:")
 		} else {
 			fmt.Fprintln(w, "Error: The behavior up to this point is:")
 		}
@@ -440,6 +464,9 @@ func Print(w io.Writer, m *model.Model, in *interp.Interp, res *Result) {
 		case res.LoopTo > 0:
 			fmt.Fprintf(w, "Back to state %d: <%s>\n", res.LoopTo, res.LoopLabel)
 		}
+	}
+	for _, n := range res.Notes {
+		fmt.Fprintln(w, n)
 	}
 	if res.Kind != Unsupported {
 		fmt.Fprintf(w, "%d states generated, %d distinct states found, %d states left on queue.\n", res.Generated, res.Distinct, res.Queue)
@@ -460,6 +487,11 @@ func FormatState(m *model.Model, in *interp.Interp, s *interp.State) string {
 			how = "waiting for a mutex"
 		}
 		fmt.Fprintf(&b, "  (%s %s at line %d)\n", in.TaskLabel(t), how, t.Line)
+	}
+	for a, n := range s.Calls {
+		if max := m.Actions[a].MaxCalls; max > 0 && n > 0 {
+			fmt.Fprintf(&b, "  (%s() started %d of %d times)\n", m.Actions[a].Name, n, max)
+		}
 	}
 	return b.String()
 }

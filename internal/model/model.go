@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -59,6 +60,8 @@ type Action struct {
 	Decl     *ast.FuncDecl
 	Params   []Param
 	Fairness Fairness
+	MaxCalls int      // //tla:max_calls: how many times it may start; 0 means no limit
+	Expected []string // //tla:expected: error variables its panics may carry (with --strict-panics)
 }
 
 // Rule is a function that takes nothing and returns a bool.
@@ -353,6 +356,8 @@ func (m *Model) classify() error {
 		fairness := Unfair
 		var values = map[string][]string{}
 		var prop *Property
+		maxCalls := 0
+		var expected []string
 		for _, dir := range dirs {
 			switch dir[0] {
 			case "ignore":
@@ -374,6 +379,26 @@ func (m *Model) classify() error {
 					return errorf("%s: //tla:leads_to names %s, which is not a function of the model", m.Pos(d.Pos()), dir[1])
 				}
 				prop = &Property{Kind: LeadsTo, Name: name, Decl: d, Other: other}
+			case "max_calls":
+				n := 0
+				if len(dir) == 2 {
+					n, _ = strconv.Atoi(dir[1])
+				}
+				if n <= 0 {
+					return errorf("%s: write //tla:max_calls N, with N at least 1", m.Pos(d.Pos()))
+				}
+				maxCalls = n
+			case "expected":
+				if len(dir) < 2 {
+					return errorf("%s: write //tla:expected ErrName...", m.Pos(d.Pos()))
+				}
+				for _, e := range dir[1:] {
+					e = strings.TrimSuffix(e, ",")
+					if err := m.CheckExpected(e); err != nil {
+						return errorf("%s: //tla:expected: %v", m.Pos(d.Pos()), err)
+					}
+					expected = append(expected, e)
+				}
 			case "values":
 				if len(dir) < 3 {
 					return errorf("%s: write //tla:values <param> <value>, <value>...", m.Pos(d.Pos()))
@@ -415,11 +440,11 @@ func (m *Model) classify() error {
 				m.StepRules = append(m.StepRules, &Rule{name, d})
 			}
 		case !ast.IsExported(name):
-			if fairness != Unfair || len(values) > 0 {
+			if fairness != Unfair || len(values) > 0 || maxCalls > 0 || expected != nil {
 				return errorf("%s: %s has directives but is not exported, so it is not an action", m.Pos(d.Pos()), name)
 			}
 		case sig.Results().Len() == 0:
-			a := &Action{Name: name, Decl: d, Fairness: fairness}
+			a := &Action{Name: name, Decl: d, Fairness: fairness, MaxCalls: maxCalls, Expected: expected}
 			for i := 0; i < sig.Params().Len(); i++ {
 				p := sig.Params().At(i)
 				if sig.Variadic() && i == sig.Params().Len()-1 {
@@ -433,6 +458,9 @@ func (m *Model) classify() error {
 			}
 			m.Actions = append(m.Actions, a)
 		case boolRule:
+			if maxCalls > 0 || expected != nil {
+				return errorf("%s: //tla:max_calls and //tla:expected are for actions; %s is a rule", m.Pos(d.Pos()), name)
+			}
 			if fairness != Unfair {
 				return errorf("%s: //tla:fair is for actions; %s is a rule", m.Pos(d.Pos()), name)
 			}
@@ -442,6 +470,29 @@ func (m *Model) classify() error {
 		}
 	}
 	return nil
+}
+
+// CheckExpected checks that name is a package-level variable of type error.
+func (m *Model) CheckExpected(name string) error {
+	for _, v := range m.Vars {
+		if v.Name == name {
+			if !types.Identical(v.Obj.Type(), types.Universe.Lookup("error").Type()) {
+				return fmt.Errorf("%s is not an error variable", name)
+			}
+			return nil
+		}
+	}
+	return fmt.Errorf("%s is not a package-level error variable of the model", name)
+}
+
+// VarNamed returns the index of the state variable called name, or -1.
+func (m *Model) VarNamed(name string) int {
+	for _, v := range m.Vars {
+		if v.Name == name {
+			return v.Index
+		}
+	}
+	return -1
 }
 
 // splitTopLevel splits "1, 2, T{1, 2}" at commas outside brackets.

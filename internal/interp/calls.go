@@ -517,7 +517,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		} else if e, ok := v.(*ErrorObj); ok && e != nil {
 			msg = e.Msg
 		}
-		panic(&Refusal{in.m.Pos(call.Pos()), msg})
+		panic(&Refusal{Pos: in.m.Pos(call.Pos()), Msg: msg, Value: v})
 	case "print", "println":
 		for _, a := range call.Args {
 			in.eval(a, sc)
@@ -545,7 +545,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	switch name {
 	case "tla.Assume":
 		if !a[0].(bool) {
-			panic(&Refusal{in.m.Pos(call.Pos()), "tla.Assume refused the call"})
+			panic(&Refusal{Pos: in.m.Pos(call.Pos()), Msg: "tla.Assume refused the call"})
 		}
 		return Tuple{}
 	case "tla.Old":
@@ -611,18 +611,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	case "errors.New":
 		return &ErrorObj{Msg: s(0)}
 	case "errors.Is":
-		target := a[1]
-		for cur := a[0]; !isNilValue(cur); {
-			if equalValues(cur, target) {
-				return true
-			}
-			e, ok := cur.(*ErrorObj)
-			if !ok {
-				break
-			}
-			cur = e.Wrap
-		}
-		return isNilValue(a[0]) && isNilValue(target)
+		return ErrorIs(a[0], a[1])
 	case "errors.Unwrap":
 		if e, ok := a[0].(*ErrorObj); ok && e != nil && e.Wrap != nil {
 			return e.Wrap
@@ -817,4 +806,19 @@ func (in *Interp) sprintf(call *ast.CallExpr, format string, args []Value) strin
 		}
 	}
 	return b.String()
+}
+
+// ErrorIs is errors.Is on two values.
+func ErrorIs(err, target Value) bool {
+	for cur := err; !isNilValue(cur); {
+		if equalValues(cur, target) {
+			return true
+		}
+		e, ok := cur.(*ErrorObj)
+		if !ok {
+			break
+		}
+		cur = e.Wrap
+	}
+	return isNilValue(err) && isNilValue(target)
 }

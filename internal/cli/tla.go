@@ -67,6 +67,11 @@ func checkWithTLA(o *options, m *model.Model, stdout, stderr io.Writer) int {
 		return 5
 	}
 	verdict := tlc.Parse(text, code)
+	if o.noCross {
+		fmt.Fprint(stdout, text)
+		fmt.Fprintf(stdout, "TLC %s: %s, %d distinct states (not cross-checked against the native engine).\n", tlc.Version, describe(verdict), verdict.Distinct)
+		return map[tlc.Kind]int{tlc.Pass: 0, tlc.Invariant: 12, tlc.Action: 12, tlc.Temporal: 13, tlc.Deadlock: 11, tlc.Failure: 12}[verdict.Kind]
+	}
 
 	c := check.New(m, o.check)
 	res := c.Run()

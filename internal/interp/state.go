@@ -12,6 +12,7 @@ import (
 type State struct {
 	Globals []Value
 	Tasks   []*Task
+	Calls   []int // per action, how many times it started; nil unless an action has //tla:max_calls
 }
 
 // Task is an action call paused at a tla.Yield or a mutex.
@@ -300,6 +301,9 @@ func (in *Interp) Encode(s *State) []byte {
 	for _, t := range s.Tasks {
 		e.task(t)
 	}
+	for _, n := range s.Calls {
+		e.int(int64(n))
+	}
 	return e.buf
 }
 
@@ -382,6 +386,9 @@ func (c *cloner) value(v Value) Value {
 		if v == nil {
 			return v
 		}
+		if immutableError(v) {
+			return v // shared, so errors.Is keeps matching the same error
+		}
 		if done, ok := c.memo[v]; ok {
 			return done.(*ErrorObj)
 		}
@@ -444,7 +451,7 @@ func (c *cloner) task(t *Task) *Task {
 // Clone deep-copies a state, keeping which names share an object.
 func Clone(s *State) *State {
 	c := &cloner{memo: map[any]any{}}
-	out := &State{Globals: c.values(s.Globals)}
+	out := &State{Globals: c.values(s.Globals), Calls: append([]int(nil), s.Calls...)}
 	for _, t := range s.Tasks {
 		out.Tasks = append(out.Tasks, c.task(t))
 	}
@@ -469,4 +476,20 @@ func (in *Interp) CallLabel(action int, args []Value) string {
 	}
 	b.WriteString(")")
 	return b.String()
+}
+
+// immutableError reports whether an error and everything it wraps are
+// plain errors, which never change once made.
+func immutableError(e *ErrorObj) bool {
+	for cur := e; cur != nil; {
+		switch w := cur.Wrap.(type) {
+		case nil, Nil:
+			return true
+		case *ErrorObj:
+			cur = w
+		default:
+			return false
+		}
+	}
+	return true
 }

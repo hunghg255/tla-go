@@ -60,7 +60,10 @@ func (e *RuntimeError) Error() string { return e.Pos + ": " + e.Msg }
 
 // Refusal is a panic the model raised itself, or a false tla.Assume. The
 // call is refused, as if it never happened.
-type Refusal struct{ Pos, Msg string }
+type Refusal struct {
+	Pos, Msg string
+	Value    Value // what was passed to panic; nil for tla.Assume
+}
 
 func (e *Refusal) Error() string { return e.Pos + ": panic: " + e.Msg }
 

@@ -77,7 +77,7 @@ var reserved = map[string]bool{
 	"Nat": true, "Int": true, "Real": true, "Cardinality": true, "IsFiniteSet": true, "Print": true, "PrintT": true,
 	"Assert": true, "ToString": true, "JavaTime": true, "Any": true, "TLCGet": true, "TLCSet": true,
 	"Permutations": true, "SortSeq": true, "RandomElement": true, "TLCEval": true, "Init": true, "Next": true,
-	"Spec": true, "vars": true, "tasks": true, "MaxTasks": true, "FreeId": true, "RemoveAt": true, "MapGet": true,
+	"Spec": true, "vars": true, "tasks": true, "calls": true, "core": true, "MaxTasks": true, "FreeId": true, "RemoveAt": true, "MapGet": true,
 	"MapSet": true, "MapDel": true, "GoDiv": true, "GoMod": true, "Abs": true, "Changed": true, "Min": true, "Max": true,
 }
 
@@ -217,6 +217,15 @@ func (g *gen) setOf(at ast.Node, vals []interp.Value) string {
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
+func (g *gen) hasMaxCalls() bool {
+	for _, a := range g.m.Actions {
+		if a.MaxCalls > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- the module ----
 
 const prelude = `GoDiv(a, b) == IF (a < 0) = (b < 0) THEN (IF a < 0 THEN -a ELSE a) \div (IF b < 0 THEN -b ELSE b)
@@ -234,7 +243,15 @@ func (g *gen) module() *Output {
 	var body strings.Builder
 	var cfg strings.Builder
 	allVars := append(append([]string{}, g.globals...), "tasks")
-	fmt.Fprintf(&body, "VARIABLES %s\n", strings.Join(allVars, ", "))
+	if g.hasMaxCalls() {
+		// calls counts the starts of each action with //tla:max_calls;
+		// core is everything else, to tell whether a call was a step.
+		fmt.Fprintf(&body, "VARIABLES %s, calls\n", strings.Join(allVars, ", "))
+		fmt.Fprintf(&body, "core == <<%s>>\n", strings.Join(allVars, ", "))
+		allVars = append(allVars, "calls")
+	} else {
+		fmt.Fprintf(&body, "VARIABLES %s\n", strings.Join(allVars, ", "))
+	}
 	fmt.Fprintf(&body, "vars == <<%s>>\n\n", strings.Join(allVars, ", "))
 	fmt.Fprintf(&body, "MaxTasks == %d\n\n", g.opts.MaxTasks)
 
@@ -261,6 +278,15 @@ func (g *gen) module() *Output {
 		init = append(init, fmt.Sprintf("%s = %s", g.globals[idx], g.expr(ini.Rhs, e)))
 	}
 	init = append(init, "tasks = <<>>")
+	if g.hasMaxCalls() {
+		var fields []string
+		for _, a := range g.m.Actions {
+			if a.MaxCalls > 0 {
+				fields = append(fields, tlaName(a.Name)+" |-> 0")
+			}
+		}
+		init = append(init, "calls = ["+strings.Join(fields, ", ")+"]")
+	}
 	initText := "Init ==\n  /\\ " + strings.Join(init, "\n  /\\ ") + "\n\n"
 
 	// Actions

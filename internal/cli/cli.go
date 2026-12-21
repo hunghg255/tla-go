@@ -35,6 +35,11 @@ Options:
   --max-tasks N       calls in flight at once, at tla.Yield or a mutex (default 2)
   --check-deadlock    fail on a state where no action changes anything
   --strict-panics     fail on panics the model raises itself, too
+  --crashes           the same as --strict-panics: report any panic, even
+                      with no rules
+  --expect ErrX       with --strict-panics, a panic carrying the error
+                      variable ErrX refuses the call (repeatable; see also
+                      //tla:expected on an action)
   --int-range A..B    ints tried for int parameters (default -3..3)
   --strings a,b,...   strings tried for string parameters (default "",a,b)
   --max-len N         longest slice or map tried (default 2)
@@ -42,6 +47,10 @@ Options:
                       tlc: translate to TLA+ and check with TLC, then
                       cross-check the verdict against the native engine
   --no-replay         do not run a counterexample on the compiled Go code
+  --replay SCHEDULE   run one printed schedule ("Replay it:" line) instead of
+                      the search, then on the compiled Go code
+  --no-cross-check    with --engine tlc, print TLC's verdict without running
+                      the native engine
   --emit-tla DIR      write the TLA+ translation (TlaGoModel.tla/.cfg) to DIR
   --frame             print an outline of the model's TLA+ before the check
   --explain           print, as JSON, what is checked and why; no check
@@ -61,6 +70,9 @@ type options struct {
 	frame    bool
 	explain  bool
 	noReplay bool
+	replay   string
+	noCross  bool
+	current  string // the model file being checked
 	files    []string
 	tlcArgs  []string
 }
@@ -110,6 +122,17 @@ func parseArgs(args []string) (*options, error) {
 			o.check.CheckDeadlock = true
 		case "--no-replay":
 			o.noReplay = true
+		case "--replay":
+			o.replay, err = get()
+		case "--no-cross-check":
+			o.noCross = true
+		case "--crashes":
+			o.check.StrictPanics = true
+		case "--expect":
+			var v string
+			if v, err = get(); err == nil {
+				o.check.Expect = append(o.check.Expect, v)
+			}
 		case "--strict-panics":
 			o.check.StrictPanics = true
 		case "--int-range":
@@ -160,7 +183,8 @@ func parseArgs(args []string) (*options, error) {
 func takesValue(flag string) bool {
 	switch flag {
 	case "-workers", "-depth", "-seed", "-aril", "-maxSetSize", "-lncheck", "-fp", "-fpbits", "-fpmem",
-		"-checkpoint", "-config", "-dfid", "-coverage", "-metadir", "-dump", "-dumpTrace", "-userFile", "-simulate":
+		"-checkpoint", "-config", "-dfid", "-coverage", "-metadir", "-dump", "-dumpTrace", "-userFile",
+		"-inv", "-invlevel", "-postCondition", "-teSpecOutDir", "-recover", "-messagesAsErrors", "-suppressMessages":
 		return true
 	}
 	return false
@@ -222,11 +246,69 @@ func Main(args []string, stdout, stderr io.Writer) int {
 	return code
 }
 
+// refusedTLC are TLC options a Go model cannot take, and why.
+var refusedTLC = map[string]string{
+	"-config":           "tla-go writes the configuration",
+	"-continue":         "tla-go stops at the first broken rule to replay it",
+	"-inv":              "write the rule as a Go function",
+	"-invlevel":         "write the rule as a Go function",
+	"-postCondition":    "write the rule as a Go function",
+	"-dfid":             "the cross-check compares a breadth-first search",
+	"-simulate":         "the cross-check compares a full search",
+	"-generate":         "the cross-check compares a full search",
+	"-difftrace":        "tla-go reads TLC's full states",
+	"-view":             "tla-go reads TLC's full states",
+	"-tool":             "tla-go reads TLC's output itself",
+	"-metadir":          "tla-go sets it",
+	"-recover":          "tla-go does not keep checkpoints",
+	"-coverage":         "it works on the TLA+ itself",
+	"-debugger":         "it works on the TLA+ itself",
+	"-generateSpecTE":   "it works on the TLA+ itself",
+	"-teSpecOutDir":     "it works on the TLA+ itself",
+	"-loadTrace":        "it works on the TLA+ itself",
+	"-messagesAsErrors": "it works on the TLA+ itself",
+	"-suppressMessages": "it works on the TLA+ itself",
+}
+
+// tlcOptionsError says why a Go model cannot take o's TLC options.
+func tlcOptionsError(o *options) error {
+	if len(o.tlcArgs) == 0 {
+		return nil
+	}
+	if o.engine != "tlc" {
+		return fmt.Errorf("%s is a TLC option: it applies to a .tla spec or --engine tlc", o.tlcArgs[0])
+	}
+	for _, a := range o.tlcArgs {
+		if why, ok := refusedTLC[a]; ok {
+			return fmt.Errorf("%s does not apply to a Go model: %s (write the TLA+ with --emit-tla DIR and check DIR/TlaGoModel.tla instead)", a, why)
+		}
+	}
+	return nil
+}
+
 func checkModel(o *options, files []string, stdout, stderr io.Writer) int {
+	o.current = files[0]
+	if err := tlcOptionsError(o); err != nil {
+		fmt.Fprintln(stderr, "tla-go:", err)
+		return 1
+	}
 	m, err := model.Load(files...)
 	if err != nil {
 		fmt.Fprintln(stderr, "tla-go:", err)
 		return 1
+	}
+	for _, e := range o.check.Expect {
+		if err := m.CheckExpected(e); err != nil {
+			fmt.Fprintln(stderr, "tla-go: --expect:", err)
+			return 1
+		}
+	}
+	if o.replay != "" {
+		if o.engine == "tlc" {
+			fmt.Fprintln(stderr, "tla-go: --replay runs the native engine; leave out --engine tlc")
+			return 1
+		}
+		return checkSchedule(o, m, stdout, stderr)
 	}
 	if o.frame || o.emitTLA != "" || o.engine == "tlc" {
 		return checkWithTLA(o, m, stdout, stderr)
@@ -242,12 +324,39 @@ func checkNative(o *options, m *model.Model, stdout io.Writer) int {
 	return replayTrace(o, m, c, res, stdout)
 }
 
+// checkSchedule runs one schedule given with --replay.
+func checkSchedule(o *options, m *model.Model, stdout, stderr io.Writer) int {
+	c := check.New(m, o.check)
+	res, err := c.RunSchedule(o.replay)
+	if err != nil {
+		fmt.Fprintln(stderr, "tla-go: --replay:", err)
+		return 1
+	}
+	header(stdout, m, res)
+	check.Print(stdout, m, c.Interp(), res)
+	return replayTrace(o, m, c, res, stdout)
+}
+
+// shellQuote quotes s for a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // replayTrace runs a safety counterexample on the compiled Go code and
 // reports whether the code reaches the same states.
 func replayTrace(o *options, m *model.Model, c *check.Checker, res *check.Result, stdout io.Writer) int {
 	code := res.Kind.ExitCode()
 	switch res.Kind {
 	case check.InvariantViolated, check.StepRuleViolated, check.RuntimeError, check.Panicked, check.Deadlock:
+		if o.replay == "" {
+			if sched := c.Schedule(res); sched != "" {
+				fmt.Fprintf(stdout, "Replay it: tla-go %s --replay %s\n", o.current, shellQuote(sched))
+			}
+		}
+	case check.Pass:
+		if o.replay == "" {
+			return code
+		}
 	default:
 		return code
 	}
