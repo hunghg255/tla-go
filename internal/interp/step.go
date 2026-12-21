@@ -205,6 +205,15 @@ type Step struct {
 	Label  string
 	Key    string // the fairness key: the call, without the task number
 	Action int    // the action the step belongs to
+	Call   *Call
+}
+
+// Call says what a step did: started an action call, or resumed a task.
+type Call struct {
+	Action int
+	Args   []Value
+	TaskID int  // the task the call became or resumed; 0 if it finished at once
+	Resume bool // a resume of task TaskID
 }
 
 // ErrNotEnabled means the step cannot be taken (a waiting task whose mutex
@@ -240,11 +249,11 @@ func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err err
 	label := in.CallLabel(action, args)
 	st, _ := in.run(t, false)
 	if st == statusDone {
-		return &Step{Next: next, Label: label, Key: label, Action: action}, nil
+		return &Step{Next: next, Label: label, Key: label, Action: action, Call: &Call{Action: action, Args: args}}, nil
 	}
 	t.ID = lowestFreeID(next.Tasks)
 	next.Tasks = append(next.Tasks, t)
-	return &Step{Next: next, Label: in.TaskLabel(t), Key: label, Action: action}, nil
+	return &Step{Next: next, Label: in.TaskLabel(t), Key: label, Action: action, Call: &Call{Action: action, Args: args, TaskID: t.ID}}, nil
 }
 
 // Resume continues the i-th task in flight.
@@ -268,7 +277,8 @@ func (in *Interp) Resume(s *State, i int) (step *Step, err error) {
 	if st == statusDone {
 		next.Tasks = append(next.Tasks[:i:i], next.Tasks[i+1:]...)
 	}
-	return &Step{Next: next, Label: label, Key: call + " resumes", Action: t.Action}, nil
+	return &Step{Next: next, Label: label, Key: call + " resumes", Action: t.Action,
+		Call: &Call{Action: t.Action, Args: t.Args, TaskID: t.ID, Resume: true}}, nil
 }
 
 // SetGlobals points the interpreter at a state's variables, for rules.

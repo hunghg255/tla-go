@@ -87,7 +87,7 @@ func checkWithTLA(o *options, m *model.Model, stdout, stderr io.Writer) int {
 	}
 	check.Print(stdout, m, c.Interp(), res)
 	fmt.Fprintf(stdout, "TLC %s agrees: %s, %d distinct states.\n", tlc.Version, describe(verdict), verdict.Distinct)
-	return res.Kind.ExitCode()
+	return replayTrace(o, m, c, res, stdout)
 }
 
 func describe(v *tlc.Verdict) string {

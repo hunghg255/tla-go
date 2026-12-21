@@ -14,6 +14,7 @@ import (
 	"github.com/hunghg255/tla-go/internal/check"
 	"github.com/hunghg255/tla-go/internal/interp"
 	"github.com/hunghg255/tla-go/internal/model"
+	"github.com/hunghg255/tla-go/internal/replay"
 )
 
 const usage = `tla-go: find the bugs your Go tests miss.
@@ -40,25 +41,28 @@ Options:
   --engine E          native (default): run the Go model directly;
                       tlc: translate to TLA+ and check with TLC, then
                       cross-check the verdict against the native engine
+  --no-replay         do not run a counterexample on the compiled Go code
   --emit-tla DIR      write the TLA+ translation (TlaGoModel.tla/.cfg) to DIR
   --frame             print an outline of the model's TLA+ before the check
   --explain           print, as JSON, what is checked and why; no check
   -h, --help          show this help
 
 Exit codes: 0 no rule broke, 1 bad command line, 2 stopped at --max-states,
-3 the model uses Go tla-go cannot run, 4 TLC and the native engine disagree,
+3 the model uses Go tla-go cannot run, 4 TLC and the native engine (or the
+compiled code, on replay) disagree,
 5 TLC could not run, 11 deadlock, 12 a rule broke or the code crashed,
 13 a property about the future broke.
 `
 
 type options struct {
-	check   check.Options
-	engine  string
-	emitTLA string
-	frame   bool
-	explain bool
-	files   []string
-	tlcArgs []string
+	check    check.Options
+	engine   string
+	emitTLA  string
+	frame    bool
+	explain  bool
+	noReplay bool
+	files    []string
+	tlcArgs  []string
 }
 
 func parseArgs(args []string) (*options, error) {
@@ -104,6 +108,8 @@ func parseArgs(args []string) (*options, error) {
 			err = intOpt(&o.check.Interp.MaxLen)
 		case "--check-deadlock":
 			o.check.CheckDeadlock = true
+		case "--no-replay":
+			o.noReplay = true
 		case "--strict-panics":
 			o.check.StrictPanics = true
 		case "--int-range":
@@ -233,7 +239,32 @@ func checkNative(o *options, m *model.Model, stdout io.Writer) int {
 	res := c.Run()
 	header(stdout, m, res)
 	check.Print(stdout, m, c.Interp(), res)
-	return res.Kind.ExitCode()
+	return replayTrace(o, m, c, res, stdout)
+}
+
+// replayTrace runs a safety counterexample on the compiled Go code and
+// reports whether the code reaches the same states.
+func replayTrace(o *options, m *model.Model, c *check.Checker, res *check.Result, stdout io.Writer) int {
+	code := res.Kind.ExitCode()
+	switch res.Kind {
+	case check.InvariantViolated, check.StepRuleViolated, check.RuntimeError, check.Panicked, check.Deadlock:
+	default:
+		return code
+	}
+	if o.noReplay || len(res.Trace) == 0 {
+		return code
+	}
+	out := replay.Replay(m, c.Interp(), res)
+	switch {
+	case out.Skipped:
+		fmt.Fprintln(stdout, "Not replayed on the compiled Go code:", out.Reason+".")
+	case out.Agrees:
+		fmt.Fprintln(stdout, "Replayed on the compiled Go code: it reaches the same states.")
+	default:
+		fmt.Fprintln(stdout, "Error: the compiled Go code does not follow this trace, which is a bug in tla-go:", out.Reason+".")
+		return 4
+	}
+	return code
 }
 
 func header(w io.Writer, m *model.Model, res *check.Result) {

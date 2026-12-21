@@ -1,0 +1,573 @@
+// Package replay runs a counterexample against the real, compiled Go code:
+// it builds the model's own files with a small main that makes the same
+// calls in the same order, pausing goroutines at tla.Yield exactly where
+// the trace does, and compares every state with the model's.
+package replay
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/format"
+	"go/types"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	tlago "github.com/hunghg255/tla-go"
+	"github.com/hunghg255/tla-go/internal/check"
+	"github.com/hunghg255/tla-go/internal/interp"
+	"github.com/hunghg255/tla-go/internal/model"
+)
+
+// Outcome of a replay.
+type Outcome struct {
+	Skipped bool   // the replay could not run; Reason says why
+	Agrees  bool   // the compiled code reached the same states
+	Reason  string // why it was skipped, or where it disagreed
+}
+
+// Replay runs res's trace on the compiled code.
+func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
+	if len(res.Trace) == 0 {
+		return Outcome{Skipped: true, Reason: "there is no trace"}
+	}
+	for _, st := range res.Trace {
+		for _, t := range st.State.Tasks {
+			if t.Waiting != nil {
+				return Outcome{Skipped: true, Reason: "a call in the trace waits for a mutex, which a replay cannot pause"}
+			}
+		}
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		return Outcome{Skipped: true, Reason: "the go command was not found"}
+	}
+	dir, err := os.MkdirTemp("", "tla-go-replay-")
+	if err != nil {
+		return Outcome{Skipped: true, Reason: err.Error()}
+	}
+	defer os.RemoveAll(dir)
+	main, err := harness(m, in, res)
+	if err != nil {
+		return Outcome{Skipped: true, Reason: err.Error()}
+	}
+	if err := writeModule(dir, m, main); err != nil {
+		return Outcome{Skipped: true, Reason: err.Error()}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, goBin, "run", ".")
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	out := stdout.String()
+	if runErr != nil && !strings.Contains(out, marker+"S\n") {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 400 {
+			msg = msg[:400] + "..."
+		}
+		return Outcome{Skipped: true, Reason: "the model did not build as a program: " + msg}
+	}
+	return compare(m, res, out, stderr.String())
+}
+
+func writeModule(dir string, m *model.Model, main string) error {
+	files := map[string]string{
+		"go.mod":            "module tlagoreplay\n\ngo 1.22\n\nrequire github.com/hunghg255/tla-go v0.0.0\n\nreplace github.com/hunghg255/tla-go => ./tlamod\n",
+		"tlamod/go.mod":     "module github.com/hunghg255/tla-go\n\ngo 1.22\n",
+		"tlamod/tla/tla.go": tlago.TlaSource,
+		"zz_tla_replay.go":  main,
+	}
+	for i, f := range m.Files {
+		f.Name.Name = "main"
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "main" {
+				fd.Name.Name = "tlaGoOriginalMain"
+			}
+		}
+		var buf bytes.Buffer
+		err := format.Node(&buf, m.Fset, f)
+		// put the names back: the model is still used afterwards
+		f.Name.Name = m.Pkg.Name()
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "tlaGoOriginalMain" {
+				fd.Name.Name = "main"
+			}
+		}
+		if err != nil {
+			return err
+		}
+		files[fmt.Sprintf("model_%d.go", i)] = buf.String()
+	}
+	for name, text := range files {
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- the generated main ----
+
+func harness(m *model.Model, in *interp.Interp, res *check.Result) (string, error) {
+	qual := types.RelativeTo(m.Pkg)
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString("func tlaReplay() {\n\ttlaruntime.SetScheduler(tlaYield)\n")
+	// //tla:any variables start from the trace's first state.
+	for _, v := range m.Vars {
+		if v.IsAny {
+			lit, err := goLiteral(res.Trace[0].State.Globals[v.Index], v.Obj.Type(), qual)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&b, "\t%s = %s\n", v.Name, lit)
+		}
+	}
+	b.WriteString("\ttlaDump()\n")
+	call := func(c *interp.Call) (string, error) {
+		a := m.Actions[c.Action]
+		var args []string
+		for i, p := range a.Params {
+			lit, err := goLiteral(c.Args[i], p.Type, qual)
+			if err != nil {
+				return "", err
+			}
+			args = append(args, lit)
+		}
+		if c.Resume {
+			return fmt.Sprintf("\ttlaResume(%d)\n", c.TaskID), nil
+		}
+		return fmt.Sprintf("\ttlaStart(%d, func() { %s(%s) })\n", c.TaskID, a.Name, strings.Join(args, ", ")), nil
+	}
+	for _, st := range res.Trace[1:] {
+		if st.Call == nil {
+			return "", errors.New("the trace does not say which calls it made")
+		}
+		line, err := call(st.Call)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(line)
+		b.WriteString("\ttlaDump()\n")
+	}
+	if res.FailedCall != nil {
+		line, err := call(res.FailedCall)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(line)
+	} else if res.Kind == check.InvariantViolated || res.Kind == check.RuntimeError {
+		if isInvariant(m, res.Name) {
+			fmt.Fprintf(&b, "\ttlaRule(%q, func() bool { return %s() })\n", res.Name, res.Name)
+		}
+	}
+	b.WriteString("}\n\nfunc tlaDump() {\n\ttlaEmit(\"S\")\n")
+	for _, v := range m.Vars {
+		fmt.Fprintf(&b, "\ttlaEmit(\"V %s = \" + tlaFormat(&%s))\n", v.Name, v.Name)
+	}
+	b.WriteString("}\n")
+	b.WriteString(runtimeSource)
+	src, err := format.Source([]byte(b.String()))
+	if err != nil {
+		return "", fmt.Errorf("generating the replay: %v", err)
+	}
+	return string(src), nil
+}
+
+// goLiteral writes a value as Go source of type t.
+func goLiteral(v interp.Value, t types.Type, qual types.Qualifier) (string, error) {
+	tname := types.TypeString(t, qual)
+	switch v := v.(type) {
+	case int64:
+		return fmt.Sprintf("%s(%d)", tname, v), nil
+	case float64:
+		return fmt.Sprintf("%s(%v)", tname, v), nil
+	case bool:
+		if _, named := t.(*types.Named); named {
+			return fmt.Sprintf("%s(%t)", tname, v), nil
+		}
+		return strconv.FormatBool(v), nil
+	case string:
+		return fmt.Sprintf("%s(%s)", tname, strconv.Quote(v)), nil
+	case interp.Nil:
+		return "nil", nil
+	case interp.SliceVal:
+		if v.Arr == nil {
+			return "nil", nil
+		}
+		st := t.Underlying().(*types.Slice)
+		var parts []string
+		for _, e := range interp.SliceElems(v) {
+			s, err := goLiteral(e, st.Elem(), qual)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, s)
+		}
+		return tname + "{" + strings.Join(parts, ", ") + "}", nil
+	case *interp.ArrayVal:
+		at := t.Underlying().(*types.Array)
+		var parts []string
+		for _, e := range v.Elems {
+			s, err := goLiteral(e, at.Elem(), qual)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, s)
+		}
+		return tname + "{" + strings.Join(parts, ", ") + "}", nil
+	case *interp.MapObj:
+		if v == nil {
+			return "nil", nil
+		}
+		mt := t.Underlying().(*types.Map)
+		var parts []string
+		for _, e := range v.SortedEntries() {
+			k, err := goLiteral(e.Key, mt.Key(), qual)
+			if err != nil {
+				return "", err
+			}
+			val, err := goLiteral(e.Val, mt.Elem(), qual)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, k+": "+val)
+		}
+		return tname + "{" + strings.Join(parts, ", ") + "}", nil
+	case *interp.StructVal:
+		st := t.Underlying().(*types.Struct)
+		var parts []string
+		for i, f := range v.Fields {
+			s, err := goLiteral(f, st.Field(i).Type(), qual)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, st.Field(i).Name()+": "+s)
+		}
+		return tname + "{" + strings.Join(parts, ", ") + "}", nil
+	case interp.PtrVal:
+		if v.Target == nil {
+			return "nil", nil
+		}
+		s, err := goLiteral(v.Target, t.Underlying().(*types.Pointer).Elem(), qual)
+		return "&" + s, err
+	}
+	return "", fmt.Errorf("cannot write %s as Go", interp.Format(v))
+}
+
+// ---- comparing ----
+
+func compare(m *model.Model, res *check.Result, out, stderr string) Outcome {
+	type state struct {
+		vars  map[string]string
+		event string
+	}
+	var states []*state
+	var events []string
+	rule := ""
+	for _, line := range strings.Split(out, "\n") {
+		var ok bool
+		if line, ok = strings.CutPrefix(line, marker); !ok {
+			continue
+		}
+		switch {
+		case line == "S":
+			states = append(states, &state{vars: map[string]string{}})
+		case strings.HasPrefix(line, "V "):
+			name, value, _ := strings.Cut(strings.TrimPrefix(line, "V "), " = ")
+			states[len(states)-1].vars[name] = value
+		case strings.HasPrefix(line, "E "):
+			events = append(events, strings.TrimPrefix(line, "E "))
+		case strings.HasPrefix(line, "R "):
+			rule = strings.TrimPrefix(line, "R ")
+		}
+	}
+	for k, st := range res.Trace {
+		if k >= len(states) {
+			return Outcome{Reason: fmt.Sprintf("the program stopped before state %d%s", k+1, crash(stderr))}
+		}
+		for i, v := range m.Vars {
+			want := interp.Format(st.State.Globals[i])
+			if got := states[k].vars[v.Name]; got != want {
+				return Outcome{Reason: fmt.Sprintf("at state %d, the model has %s = %s but the compiled code has %s", k+1, v.Name, want, got)}
+			}
+		}
+		if k == 0 {
+			continue
+		}
+		want := "done"
+		if c := st.Call; c.TaskID != 0 {
+			for _, t := range st.State.Tasks {
+				if t.ID == c.TaskID {
+					want = "yield"
+				}
+			}
+		}
+		if got := events[k-1]; got != want {
+			return Outcome{Reason: fmt.Sprintf("step %d (%s) should end with %q, but the compiled code's call ended with %q", k+1, st.Label, want, got)}
+		}
+	}
+	switch {
+	case res.FailedCall != nil:
+		got := ""
+		if len(events) >= len(res.Trace) {
+			got = events[len(res.Trace)-1]
+		}
+		if !strings.HasPrefix(got, "panic") && !strings.Contains(stderr, "fatal error") {
+			return Outcome{Reason: fmt.Sprintf("%s should fail, but in the compiled code it ended with %q", res.FailedLabel, got)}
+		}
+	case res.Kind == check.InvariantViolated:
+		if rule != res.Name+" false" {
+			return Outcome{Reason: fmt.Sprintf("the rule %s should return false; the compiled code gives %q", res.Name, rule)}
+		}
+	case res.Kind == check.RuntimeError && isInvariant(m, res.Name):
+		if !strings.HasPrefix(rule, res.Name+" panic") {
+			return Outcome{Reason: fmt.Sprintf("the rule %s should fail; the compiled code gives %q", res.Name, rule)}
+		}
+	}
+	return Outcome{Agrees: true}
+}
+
+func crash(stderr string) string {
+	if i := strings.Index(stderr, "fatal error"); i >= 0 {
+		line, _, _ := strings.Cut(stderr[i:], "\n")
+		return " (" + line + ")"
+	}
+	return ""
+}
+
+func isInvariant(m *model.Model, name string) bool {
+	for _, r := range m.Invariants {
+		if r.Name == name && name != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// marker starts every line the harness prints, so the model's own output
+// is ignored.
+const marker = "\x00tla-go "
+
+const header = `package main
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	tlaruntime "github.com/hunghg255/tla-go/tla"
+)
+
+func main() { tlaReplay() }
+
+`
+
+const runtimeSource = `
+type tlaTask struct{ resume chan struct{} }
+
+var (
+	tlaTasks  = map[int]*tlaTask{}
+	tlaCur    *tlaTask
+	tlaEvents = make(chan string)
+	_         = errors.New
+)
+
+func tlaEmit(s string) { os.Stdout.WriteString("\x00tla-go " + s + "\n") }
+
+func tlaYield() {
+	t := tlaCur
+	tlaEvents <- "yield"
+	<-t.resume
+}
+
+func tlaStart(id int, f func()) {
+	t := &tlaTask{resume: make(chan struct{})}
+	tlaTasks[id] = t
+	tlaCur = t
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				tlaEvents <- fmt.Sprint("panic: ", r)
+				return
+			}
+			tlaEvents <- "done"
+		}()
+		f()
+	}()
+	tlaWait(id)
+}
+
+func tlaResume(id int) {
+	t := tlaTasks[id]
+	tlaCur = t
+	t.resume <- struct{}{}
+	tlaWait(id)
+}
+
+func tlaWait(id int) {
+	ev := <-tlaEvents
+	tlaEmit("E " + strings.ReplaceAll(ev, "\n", " "))
+	if ev != "yield" {
+		delete(tlaTasks, id)
+	}
+}
+
+func tlaRule(name string, f func() bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			tlaEmit(fmt.Sprint("R ", name, " panic: ", r))
+		}
+	}()
+	tlaEmit(fmt.Sprint("R ", name, " ", f()))
+}
+
+var tlaErrorType = reflect.TypeOf((*error)(nil)).Elem()
+var tlaMutexType = reflect.TypeOf(sync.Mutex{})
+
+func tlaFormat(p any) string {
+	var b strings.Builder
+	tlaFmt(&b, reflect.ValueOf(p).Elem())
+	return b.String()
+}
+
+func tlaFmt(b *strings.Builder, v reflect.Value) {
+	if v.Type() == tlaMutexType {
+		m := v.Addr().Interface().(*sync.Mutex)
+		if m.TryLock() {
+			m.Unlock()
+			b.WriteString("unlocked")
+		} else {
+			b.WriteString("locked")
+		}
+		return
+	}
+	switch v.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		b.WriteString(strconv.FormatInt(v.Int(), 10))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		b.WriteString(strconv.FormatUint(v.Uint(), 10))
+	case reflect.Float32, reflect.Float64:
+		f := v.Float()
+		if f == math.Trunc(f) && math.Abs(f) < 1e15 {
+			b.WriteString(strconv.FormatFloat(f, 'f', 1, 64))
+		} else {
+			b.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+		}
+	case reflect.Bool:
+		b.WriteString(strconv.FormatBool(v.Bool()))
+	case reflect.String:
+		b.WriteString(strconv.Quote(v.String()))
+	case reflect.Slice:
+		if v.Len() == 0 {
+			b.WriteString("nil")
+			return
+		}
+		tlaList(b, v)
+	case reflect.Array:
+		tlaList(b, v)
+	case reflect.Map:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		keys := v.MapKeys()
+		sort.Slice(keys, func(i, j int) bool { return tlaLess(keys[i], keys[j]) })
+		b.WriteString("{")
+		for i, k := range keys {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			tlaFmt(b, k)
+			b.WriteString(": ")
+			tlaFmt(b, v.MapIndex(k))
+		}
+		b.WriteString("}")
+	case reflect.Struct:
+		b.WriteString(v.Type().Name())
+		b.WriteString("{")
+		for i := 0; i < v.NumField(); i++ {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			b.WriteString(v.Type().Field(i).Name)
+			b.WriteString(": ")
+			f := v.Field(i)
+			if !f.CanInterface() && f.CanAddr() {
+				f = reflect.NewAt(f.Type(), f.Addr().UnsafePointer()).Elem()
+			}
+			tlaFmt(b, f)
+		}
+		b.WriteString("}")
+	case reflect.Pointer:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("&")
+		tlaFmt(b, v.Elem())
+	case reflect.Interface:
+		if v.IsNil() {
+			b.WriteString("nil")
+			return
+		}
+		if v.Type() == tlaErrorType {
+			b.WriteString("error(" + strconv.Quote(v.Interface().(error).Error()) + ")")
+			return
+		}
+		tlaFmt(b, v.Elem())
+	default:
+		fmt.Fprintf(b, "%v", v)
+	}
+}
+
+func tlaList(b *strings.Builder, v reflect.Value) {
+	b.WriteString("[")
+	for i := 0; i < v.Len(); i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		tlaFmt(b, v.Index(i))
+	}
+	b.WriteString("]")
+}
+
+func tlaLess(a, b reflect.Value) bool {
+	switch a.Kind() {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return a.Int() < b.Int()
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return a.Uint() < b.Uint()
+	case reflect.Float32, reflect.Float64:
+		return a.Float() < b.Float()
+	case reflect.String:
+		return a.String() < b.String()
+	case reflect.Bool:
+		return !a.Bool() && b.Bool()
+	}
+	var x, y strings.Builder
+	tlaFmt(&x, a)
+	tlaFmt(&y, b)
+	return x.String() < y.String()
+}
+`

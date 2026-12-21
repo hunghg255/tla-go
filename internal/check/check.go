@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +60,7 @@ func (k Kind) ExitCode() int {
 type TraceStep struct {
 	Label string
 	State *interp.State
+	Call  *interp.Call // nil for the initial state
 }
 
 // Result is what a check found.
@@ -70,6 +72,9 @@ type Result struct {
 	LoopTo    int    // liveness: 1-based state the behaviour loops back to (0: none)
 	LoopLabel string // the step that closes the loop
 	Stutter   bool   // liveness: the behaviour ends by stuttering forever
+
+	FailedCall  *interp.Call // the call that crashed after the last state
+	FailedLabel string
 
 	Generated, Distinct, Queue, Depth int
 	InitStates                        int
@@ -92,6 +97,7 @@ type Checker struct {
 	states []*interp.State
 	parent []int32
 	label  []string
+	via    []*interp.Call
 	depth  []int32
 	seen   map[[16]byte]int32
 	edges  [][]edge
@@ -99,6 +105,8 @@ type Checker struct {
 	generated int
 	initCount int
 	rank      func(int32) int32 // liveness: how far a state is from the start
+
+	pendingCall *interp.Call // the call of the step being added
 }
 
 // New prepares a check.
@@ -127,7 +135,7 @@ func (c *Checker) fingerprint(s *interp.State) [16]byte {
 func (c *Checker) trace(i int32) []TraceStep {
 	var out []TraceStep
 	for ; i >= 0; i = c.parent[i] {
-		out = append(out, TraceStep{Label: c.label[i], State: c.states[i]})
+		out = append(out, TraceStep{Label: c.label[i], State: c.states[i], Call: c.via[i]})
 	}
 	for l, r := 0, len(out)-1; l < r; l, r = l+1, r-1 {
 		out[l], out[r] = out[r], out[l]
@@ -177,7 +185,7 @@ func (c *Checker) traceTo(s *interp.State, parent int32, label string) []TraceSt
 	if parent >= 0 {
 		tr = c.trace(parent)
 	}
-	return append(tr, TraceStep{Label: label, State: s})
+	return append(tr, TraceStep{Label: label, State: s, Call: c.pendingCall})
 }
 
 // constraintsHoldIn evaluates the //tla:constraint functions in a state.
@@ -226,6 +234,7 @@ func (c *Checker) add(s *interp.State, parent int32, label string) (int32, bool)
 	c.states = append(c.states, s)
 	c.parent = append(c.parent, parent)
 	c.label = append(c.label, label)
+	c.via = append(c.via, c.pendingCall)
 	d := int32(1)
 	if parent >= 0 {
 		d = c.depth[parent] + 1
@@ -307,12 +316,14 @@ func (c *Checker) run() *Result {
 			if c.fingerprint(step.Next) == sfp {
 				return nil // a call that changes nothing is not a step
 			}
+			c.pendingCall = step.Call
+			defer func() { c.pendingCall = nil }()
 			c.generated++
 			enabled++
 			for _, r := range c.m.StepRules {
 				v, err := c.in.CallRule(r.Decl, step.Next.Globals, s.Globals)
 				if err != nil || v == false {
-					tr := append(c.trace(i), TraceStep{Label: step.Label, State: step.Next})
+					tr := append(c.trace(i), TraceStep{Label: step.Label, State: step.Next, Call: step.Call})
 					if err != nil {
 						var unsupported *interp.Unsupported
 						if errors.As(err, &unsupported) {
@@ -350,18 +361,27 @@ func (c *Checker) run() *Result {
 			}
 			return nil
 		}
+		failed := func(res *Result, call *interp.Call) *Result {
+			res.Queue = len(queue) - head - 1
+			if (res.Kind == RuntimeError || res.Kind == Panicked) && len(res.Trace) > 0 && res.Trace[len(res.Trace)-1].State == s {
+				res.FailedCall = call
+				res.FailedLabel = c.in.CallLabel(call.Action, call.Args)
+				if call.Resume {
+					res.FailedLabel += " resumes [task " + strconv.Itoa(call.TaskID) + "]"
+				}
+			}
+			return res
+		}
 		for a := range c.m.Actions {
 			for _, args := range combos[a] {
 				if res := try(c.in.Start(s, a, args)); res != nil {
-					res.Queue = len(queue) - head - 1
-					return res
+					return failed(res, &interp.Call{Action: a, Args: args})
 				}
 			}
 		}
-		for t := range s.Tasks {
+		for t, task := range s.Tasks {
 			if res := try(c.in.Resume(s, t)); res != nil {
-				res.Queue = len(queue) - head - 1
-				return res
+				return failed(res, &interp.Call{Action: task.Action, Args: task.Args, TaskID: task.ID, Resume: true})
 			}
 		}
 		if enabled == 0 && c.opts.CheckDeadlock {
@@ -413,6 +433,8 @@ func Print(w io.Writer, m *model.Model, in *interp.Interp, res *Result) {
 			fmt.Fprintln(w)
 		}
 		switch {
+		case res.FailedLabel != "":
+			fmt.Fprintf(w, "Then <%s> fails.\n", res.FailedLabel)
 		case res.Stutter:
 			fmt.Fprintf(w, "State %d: Stuttering\n", len(res.Trace)+1)
 		case res.LoopTo > 0:
