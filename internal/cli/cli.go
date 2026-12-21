@@ -1,0 +1,320 @@
+// Package cli is the tla-go command line.
+package cli
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/hunghg255/tla-go/internal/check"
+	"github.com/hunghg255/tla-go/internal/interp"
+	"github.com/hunghg255/tla-go/internal/model"
+)
+
+const usage = `tla-go: find the bugs your Go tests miss.
+
+Usage:
+  tla-go [options] model.go [more.go | dir ...]
+  tla-go [TLC options] Spec.tla
+  tla-go --explain model.go
+
+A model is a plain Go file. Its package-level variables are the state, its
+exported functions without results are the actions, and its exported
+functions that take nothing and return a bool are the rules. tla-go calls
+every action with every argument, in every order, and checks every rule in
+every state. tla.Yield() marks where another call may run in between.
+
+Options:
+  --max-states N      stop after N distinct states (default 1000000; exit 2)
+  --max-tasks N       calls in flight at once, at tla.Yield or a mutex (default 2)
+  --check-deadlock    fail on a state where no action changes anything
+  --strict-panics     fail on panics the model raises itself, too
+  --int-range A..B    ints tried for int parameters (default -3..3)
+  --strings a,b,...   strings tried for string parameters (default "",a,b)
+  --max-len N         longest slice or map tried (default 2)
+  --engine E          native (default): run the Go model directly;
+                      tlc: translate to TLA+ and check with TLC, then
+                      cross-check the verdict against the native engine
+  --emit-tla DIR      write the TLA+ translation (TlaGoModel.tla/.cfg) to DIR
+  --frame             print an outline of the model's TLA+ before the check
+  --explain           print, as JSON, what is checked and why; no check
+  -h, --help          show this help
+
+Exit codes: 0 no rule broke, 1 bad command line, 2 stopped at --max-states,
+3 the model uses Go tla-go cannot run, 4 TLC and the native engine disagree,
+5 TLC could not run, 11 deadlock, 12 a rule broke or the code crashed,
+13 a property about the future broke.
+`
+
+type options struct {
+	check   check.Options
+	engine  string
+	emitTLA string
+	frame   bool
+	explain bool
+	files   []string
+	tlcArgs []string
+}
+
+func parseArgs(args []string) (*options, error) {
+	o := &options{engine: "native"}
+	need := func(i int, name string) (string, error) {
+		if i+1 >= len(args) {
+			return "", fmt.Errorf("%s needs a value", name)
+		}
+		return args[i+1], nil
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		name, value, hasValue := strings.Cut(a, "=")
+		get := func() (string, error) {
+			if hasValue {
+				return value, nil
+			}
+			v, err := need(i, name)
+			i++
+			return v, err
+		}
+		intOpt := func(dst *int) error {
+			v, err := get()
+			if err != nil {
+				return err
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return fmt.Errorf("%s needs a number, not %q", name, v)
+			}
+			*dst = n
+			return nil
+		}
+		var err error
+		switch name {
+		case "-h", "--help", "-help":
+			return nil, errHelp
+		case "--max-states":
+			err = intOpt(&o.check.MaxStates)
+		case "--max-tasks":
+			err = intOpt(&o.check.MaxTasks)
+		case "--max-len":
+			err = intOpt(&o.check.Interp.MaxLen)
+		case "--check-deadlock":
+			o.check.CheckDeadlock = true
+		case "--strict-panics":
+			o.check.StrictPanics = true
+		case "--int-range":
+			var v string
+			if v, err = get(); err == nil {
+				lo, hi, ok := strings.Cut(v, "..")
+				a, e1 := strconv.ParseInt(lo, 10, 64)
+				b, e2 := strconv.ParseInt(hi, 10, 64)
+				if !ok || e1 != nil || e2 != nil || a > b {
+					err = fmt.Errorf("--int-range needs A..B, such as -3..3")
+				}
+				o.check.Interp.IntMin, o.check.Interp.IntMax = a, b
+			}
+		case "--strings":
+			var v string
+			if v, err = get(); err == nil {
+				o.check.Interp.Strings = strings.Split(v, ",")
+			}
+		case "--engine":
+			if o.engine, err = get(); err == nil && o.engine != "native" && o.engine != "tlc" {
+				err = fmt.Errorf("--engine is native or tlc, not %q", o.engine)
+			}
+		case "--emit-tla":
+			o.emitTLA, err = get()
+		case "--frame":
+			o.frame = true
+		case "--explain":
+			o.explain = true
+		default:
+			if strings.HasPrefix(a, "-") {
+				// TLC's own options, for a .tla spec
+				o.tlcArgs = append(o.tlcArgs, a)
+				if takesValue(a) && i+1 < len(args) {
+					i++
+					o.tlcArgs = append(o.tlcArgs, args[i])
+				}
+				continue
+			}
+			o.files = append(o.files, a)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	return o, nil
+}
+
+func takesValue(flag string) bool {
+	switch flag {
+	case "-workers", "-depth", "-seed", "-aril", "-maxSetSize", "-lncheck", "-fp", "-fpbits", "-fpmem",
+		"-checkpoint", "-config", "-dfid", "-coverage", "-metadir", "-dump", "-dumpTrace", "-userFile", "-simulate":
+		return true
+	}
+	return false
+}
+
+var errHelp = errors.New("help")
+
+// Main runs the command line and returns the exit code.
+func Main(args []string, stdout, stderr io.Writer) int {
+	o, err := parseArgs(args)
+	if errors.Is(err, errHelp) {
+		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "tla-go:", err)
+		return 1
+	}
+	if len(o.files) == 0 {
+		fmt.Fprint(stderr, usage)
+		return 1
+	}
+	var goFiles, specs []string
+	for _, f := range o.files {
+		matches, _ := filepath.Glob(f)
+		if len(matches) == 0 {
+			matches = []string{f}
+		}
+		sort.Strings(matches)
+		for _, m := range matches {
+			if strings.HasSuffix(m, ".go") || isDir(m) {
+				goFiles = append(goFiles, m)
+			} else {
+				specs = append(specs, m)
+			}
+		}
+	}
+	if o.explain {
+		return explain(goFiles, stdout, stderr)
+	}
+	code := 0
+	several := len(goFiles)+len(specs) > 1
+	for _, f := range goFiles {
+		if several {
+			fmt.Fprintf(stdout, "Checking %s\n", f)
+		}
+		if c := checkModel(o, []string{f}, stdout, stderr); code == 0 {
+			code = c
+		}
+	}
+	for _, s := range specs {
+		if several {
+			fmt.Fprintf(stdout, "Checking %s\n", s)
+		}
+		if c := checkSpec(o, s, stdout, stderr); code == 0 {
+			code = c
+		}
+	}
+	return code
+}
+
+func checkModel(o *options, files []string, stdout, stderr io.Writer) int {
+	m, err := model.Load(files...)
+	if err != nil {
+		fmt.Fprintln(stderr, "tla-go:", err)
+		return 1
+	}
+	if o.frame || o.emitTLA != "" || o.engine == "tlc" {
+		return checkWithTLA(o, m, stdout, stderr)
+	}
+	return checkNative(o, m, stdout)
+}
+
+func checkNative(o *options, m *model.Model, stdout io.Writer) int {
+	c := check.New(m, o.check)
+	res := c.Run()
+	header(stdout, m, res)
+	check.Print(stdout, m, c.Interp(), res)
+	return res.Kind.ExitCode()
+}
+
+func header(w io.Writer, m *model.Model, res *check.Result) {
+	rules := len(m.Invariants) + len(m.StepRules)
+	fmt.Fprintf(w, "Checking %s: %d state variables, %d actions, %d invariants and checks, %d properties, %d initial states.\n",
+		m.Name, len(m.Vars), len(m.Actions), rules, len(m.Properties), res.InitStates)
+}
+
+func explain(files []string, stdout, stderr io.Writer) int {
+	type fn struct {
+		Name   string `json:"name"`
+		Role   string `json:"role"`
+		Detail string `json:"detail,omitempty"`
+	}
+	type report struct {
+		File      string   `json:"file"`
+		State     []string `json:"state"`
+		Functions []fn     `json:"functions"`
+		Error     string   `json:"error,omitempty"`
+	}
+	var out []report
+	code := 0
+	for _, f := range files {
+		m, err := model.Load(f)
+		if err != nil {
+			out = append(out, report{File: f, Error: err.Error()})
+			code = 1
+			continue
+		}
+		r := report{File: f}
+		for _, v := range m.Vars {
+			desc := v.Name + " " + v.Obj.Type().String()
+			if v.IsAny {
+				desc += " (every value)"
+			}
+			r.State = append(r.State, desc)
+		}
+		in := interp.New(m, interp.Options{})
+		for _, a := range m.Actions {
+			detail := ""
+			combos, err := in.ArgCombos(a)
+			if err != nil {
+				detail = err.Error()
+			} else {
+				detail = fmt.Sprintf("%d argument lists", len(combos))
+			}
+			switch a.Fairness {
+			case model.WeakFair:
+				detail += ", fair"
+			case model.StrongFair:
+				detail += ", strongly fair"
+			}
+			r.Functions = append(r.Functions, fn{a.Name, "action", detail})
+		}
+		for _, x := range m.Invariants {
+			r.Functions = append(r.Functions, fn{x.Name, "invariant", ""})
+		}
+		for _, x := range m.StepRules {
+			r.Functions = append(r.Functions, fn{x.Name, "always", "a rule about each step"})
+		}
+		for _, x := range m.Constraints {
+			r.Functions = append(r.Functions, fn{x.Name, "constraint", ""})
+		}
+		for _, p := range m.Properties {
+			d := ""
+			if p.Other != nil {
+				d = "leads to " + p.Other.Name.Name
+			}
+			r.Functions = append(r.Functions, fn{p.Name, string(p.Kind), d})
+		}
+		for _, s := range m.Skipped {
+			r.Functions = append(r.Functions, fn{s.Name, "not checked", s.Reason})
+		}
+		out = append(out, r)
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	enc.Encode(out)
+	return code
+}
+
+func isDir(p string) bool {
+	return !strings.HasSuffix(p, ".tla") && !strings.HasSuffix(p, ".cfg") && filepath.Ext(p) == "" && dirExists(p)
+}

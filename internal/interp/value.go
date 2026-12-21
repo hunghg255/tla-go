@@ -1,0 +1,408 @@
+package interp
+
+import (
+	"fmt"
+	"go/types"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Value is one Go value as the interpreter holds it:
+//
+//	int64, float64, bool, string   numbers, booleans and strings
+//	Nil                            nil of an interface or error
+//	SliceVal                       a slice header over an *ArrayObj
+//	*ArrayVal                      a Go array (a value type)
+//	*MapObj                        a map (nil map is a nil *MapObj)
+//	*StructVal                     a struct (a value type)
+//	PtrVal                         a pointer to a struct
+//	*ErrorObj                      an error made by errors.New or fmt.Errorf
+//	*MutexObj                      a sync.Mutex
+//	Tuple                          several results of one call
+type Value any
+
+// Nil is the nil of interfaces and errors.
+type Nil struct{}
+
+// ArrayObj is the backing array of slices; several slices may share one.
+type ArrayObj struct{ Elems []Value }
+
+// SliceVal is a slice header.
+type SliceVal struct {
+	Arr           *ArrayObj
+	Off, Len, Cap int
+}
+
+// ArrayVal is a fixed-size Go array.
+type ArrayVal struct{ Elems []Value }
+
+// StructVal is a struct value.
+type StructVal struct {
+	Type   types.Type // *types.Named or *types.Struct
+	Fields []Value
+}
+
+// PtrVal points at a struct.
+type PtrVal struct{ Target *StructVal }
+
+// ErrorObj is an error value; errors compare by identity, as in Go.
+type ErrorObj struct {
+	Msg  string
+	Wrap Value // the error wrapped with %w, or nil
+}
+
+// MutexObj is a sync.Mutex.
+type MutexObj struct{ Held bool }
+
+// MapObj is a map. Entries are kept by a canonical key string.
+type MapObj struct {
+	Entries map[string]*MapEntry
+}
+
+// MapEntry is one key and value of a map.
+type MapEntry struct{ Key, Val Value }
+
+// Tuple holds the results of a call with several results.
+type Tuple []Value
+
+func newMap() *MapObj { return &MapObj{Entries: map[string]*MapEntry{}} }
+
+// SortedEntries returns the entries of a map ordered by key.
+func (m *MapObj) SortedEntries() []*MapEntry {
+	if m == nil {
+		return nil
+	}
+	out := make([]*MapEntry, 0, len(m.Entries))
+	for _, e := range m.Entries {
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return compareValues(out[i].Key, out[j].Key) < 0 })
+	return out
+}
+
+func (s SliceVal) elems() []Value {
+	if s.Arr == nil {
+		return nil
+	}
+	return s.Arr.Elems[s.Off : s.Off+s.Len]
+}
+
+// keyString is a canonical string for a comparable value, used as map key.
+func keyString(v Value) string {
+	var b strings.Builder
+	writeKey(&b, v)
+	return b.String()
+}
+
+func writeKey(b *strings.Builder, v Value) {
+	switch v := v.(type) {
+	case int64:
+		b.WriteString("i")
+		b.WriteString(strconv.FormatInt(v, 10))
+	case float64:
+		b.WriteString("f")
+		b.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
+	case bool:
+		if v {
+			b.WriteString("T")
+		} else {
+			b.WriteString("F")
+		}
+	case string:
+		b.WriteString(strconv.Quote(v))
+	case Nil:
+		b.WriteString("nil")
+	case *StructVal:
+		b.WriteString("{")
+		for _, f := range v.Fields {
+			writeKey(b, f)
+			b.WriteString(",")
+		}
+		b.WriteString("}")
+	case *ArrayVal:
+		b.WriteString("[")
+		for _, f := range v.Elems {
+			writeKey(b, f)
+			b.WriteString(",")
+		}
+		b.WriteString("]")
+	case PtrVal:
+		fmt.Fprintf(b, "p%p", v.Target)
+	case *ErrorObj:
+		fmt.Fprintf(b, "e%p", v)
+	default:
+		fmt.Fprintf(b, "?%T", v)
+	}
+}
+
+// compareValues orders values of one type: numbers, strings, bools,
+// structs and arrays field by field.
+func compareValues(a, b Value) int {
+	switch a := a.(type) {
+	case int64:
+		if bv, ok := b.(int64); ok {
+			switch {
+			case a < bv:
+				return -1
+			case a > bv:
+				return 1
+			}
+			return 0
+		}
+	case float64:
+		if bv, ok := b.(float64); ok {
+			switch {
+			case a < bv:
+				return -1
+			case a > bv:
+				return 1
+			}
+			return 0
+		}
+	case string:
+		if bv, ok := b.(string); ok {
+			return strings.Compare(a, bv)
+		}
+	case bool:
+		if bv, ok := b.(bool); ok {
+			switch {
+			case a == bv:
+				return 0
+			case !a:
+				return -1
+			}
+			return 1
+		}
+	case *StructVal:
+		if bv, ok := b.(*StructVal); ok {
+			for i := range a.Fields {
+				if c := compareValues(a.Fields[i], bv.Fields[i]); c != 0 {
+					return c
+				}
+			}
+			return 0
+		}
+	case *ArrayVal:
+		if bv, ok := b.(*ArrayVal); ok {
+			for i := range a.Elems {
+				if c := compareValues(a.Elems[i], bv.Elems[i]); c != 0 {
+					return c
+				}
+			}
+			return 0
+		}
+	}
+	return strings.Compare(keyString(a), keyString(b))
+}
+
+// equalValues is Go's == on two values of one type.
+func equalValues(a, b Value) bool {
+	switch av := a.(type) {
+	case *StructVal:
+		bv, ok := b.(*StructVal)
+		if !ok {
+			return false
+		}
+		for i := range av.Fields {
+			if !equalValues(av.Fields[i], bv.Fields[i]) {
+				return false
+			}
+		}
+		return true
+	case *ArrayVal:
+		bv, ok := b.(*ArrayVal)
+		if !ok {
+			return false
+		}
+		for i := range av.Elems {
+			if !equalValues(av.Elems[i], bv.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case SliceVal:
+		return isNilValue(b) && av.Arr == nil
+	case *MapObj:
+		return isNilValue(b) && av == nil
+	case PtrVal:
+		if bv, ok := b.(PtrVal); ok {
+			return av.Target == bv.Target
+		}
+		return isNilValue(b) && av.Target == nil
+	case Nil:
+		return isNilValue(b)
+	case *ErrorObj:
+		bv, ok := b.(*ErrorObj)
+		return ok && av == bv
+	}
+	if isNilValue(b) {
+		return isNilValue(a)
+	}
+	return a == b
+}
+
+func isNilValue(v Value) bool {
+	switch v := v.(type) {
+	case Nil:
+		return true
+	case nil:
+		return true
+	case SliceVal:
+		return v.Arr == nil
+	case *MapObj:
+		return v == nil
+	case PtrVal:
+		return v.Target == nil
+	case *ErrorObj:
+		return v == nil
+	}
+	return false
+}
+
+// copyValue copies the value-type parts of v (structs and arrays), as Go
+// does on assignment. Maps, slices and pointers keep pointing at the same
+// objects.
+func copyValue(v Value) Value {
+	switch v := v.(type) {
+	case *StructVal:
+		out := &StructVal{Type: v.Type, Fields: make([]Value, len(v.Fields))}
+		for i, f := range v.Fields {
+			out.Fields[i] = copyValue(f)
+		}
+		return out
+	case *ArrayVal:
+		out := &ArrayVal{Elems: make([]Value, len(v.Elems))}
+		for i, f := range v.Elems {
+			out.Elems[i] = copyValue(f)
+		}
+		return out
+	}
+	return v
+}
+
+// Format prints a value the way the trace shows it.
+func Format(v Value) string {
+	var b strings.Builder
+	format(&b, v)
+	return b.String()
+}
+
+func format(b *strings.Builder, v Value) {
+	switch v := v.(type) {
+	case int64:
+		b.WriteString(strconv.FormatInt(v, 10))
+	case float64:
+		if v == math.Trunc(v) && math.Abs(v) < 1e15 {
+			b.WriteString(strconv.FormatFloat(v, 'f', 1, 64))
+		} else {
+			b.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
+		}
+	case bool:
+		b.WriteString(strconv.FormatBool(v))
+	case string:
+		b.WriteString(strconv.Quote(v))
+	case Nil, nil:
+		b.WriteString("nil")
+	case SliceVal:
+		if v.Arr == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("[")
+		for i, e := range v.elems() {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			format(b, e)
+		}
+		b.WriteString("]")
+	case *ArrayVal:
+		b.WriteString("[")
+		for i, e := range v.Elems {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			format(b, e)
+		}
+		b.WriteString("]")
+	case *MapObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("{")
+		for i, e := range v.SortedEntries() {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			format(b, e.Key)
+			b.WriteString(": ")
+			format(b, e.Val)
+		}
+		b.WriteString("}")
+	case *StructVal:
+		st := structOf(v.Type)
+		if named, ok := v.Type.(*types.Named); ok {
+			b.WriteString(named.Obj().Name())
+		}
+		b.WriteString("{")
+		for i, f := range v.Fields {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			if st != nil {
+				b.WriteString(st.Field(i).Name())
+				b.WriteString(": ")
+			}
+			format(b, f)
+		}
+		b.WriteString("}")
+	case PtrVal:
+		if v.Target == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("&")
+		format(b, v.Target)
+	case *ErrorObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("error(")
+		b.WriteString(strconv.Quote(errorMessage(v)))
+		b.WriteString(")")
+	case *MutexObj:
+		if v.Held {
+			b.WriteString("locked")
+		} else {
+			b.WriteString("unlocked")
+		}
+	case Tuple:
+		b.WriteString("(")
+		for i, e := range v {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			format(b, e)
+		}
+		b.WriteString(")")
+	default:
+		fmt.Fprintf(b, "%v", v)
+	}
+}
+
+func errorMessage(e *ErrorObj) string { return e.Msg }
+
+func structOf(t types.Type) *types.Struct {
+	if t == nil {
+		return nil
+	}
+	st, _ := t.Underlying().(*types.Struct)
+	return st
+}
+
+// SliceElems returns the elements a slice shows.
+func SliceElems(s SliceVal) []Value { return s.elems() }

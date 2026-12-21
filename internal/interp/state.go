@@ -1,0 +1,466 @@
+package interp
+
+import (
+	"encoding/binary"
+	"go/ast"
+	"math"
+	"strconv"
+	"strings"
+)
+
+// State is one state of the model: its variables and the calls in flight.
+type State struct {
+	Globals []Value
+	Tasks   []*Task
+}
+
+// Task is an action call paused at a tla.Yield or a mutex.
+type Task struct {
+	ID      int // the n in [task n]
+	Action  int
+	Args    []Value
+	Frames  []*Frame
+	Defers  []*Deferred
+	Waiting *MutexObj // the mutex this task is blocked on, if any
+	Line    int       // where it is paused, for the trace
+
+	root *Scope        // set when the function frame ends, to read named results
+	decl *ast.FuncDecl // the function the task runs
+}
+
+type frameKind uint8
+
+const (
+	frameFunc frameKind = iota
+	frameBlock
+	frameFor
+	frameRange
+	frameSwitch
+)
+
+// Frame is one block being executed.
+type Frame struct {
+	Kind   frameKind
+	Node   ast.Node // *ast.FuncDecl, *ast.BlockStmt, *ast.ForStmt, *ast.RangeStmt, *ast.CaseClause
+	PC     int
+	Scopes []*Scope // scopes this frame owns, outermost first
+	Label  string
+
+	// for range loops
+	RangeX    Value
+	RangeKeys []Value
+	Idx       int
+
+	// for switch clauses: the switch statement and the clause index
+	Switch *ast.SwitchStmt
+	Clause int
+}
+
+// Scope holds local variables.
+type Scope struct {
+	Parent *Scope
+	Names  []string
+	Vals   []Value
+}
+
+// Deferred is a call registered with defer.
+type Deferred struct {
+	Call *ast.CallExpr
+	Fn   *callable
+	Args []Value
+}
+
+func (s *Scope) lookup(name string) (*Scope, int) {
+	for sc := s; sc != nil; sc = sc.Parent {
+		for i := len(sc.Names) - 1; i >= 0; i-- {
+			if sc.Names[i] == name {
+				return sc, i
+			}
+		}
+	}
+	return nil, -1
+}
+
+func (s *Scope) define(name string, v Value) {
+	for i, n := range s.Names {
+		if n == name {
+			s.Vals[i] = v
+			return
+		}
+	}
+	s.Names = append(s.Names, name)
+	s.Vals = append(s.Vals, v)
+}
+
+func (f *Frame) body() *Scope { return f.Scopes[len(f.Scopes)-1] }
+
+func (f *Frame) stmts() []ast.Stmt {
+	switch n := f.Node.(type) {
+	case *ast.FuncDecl:
+		return n.Body.List
+	case *ast.BlockStmt:
+		return n.List
+	case *ast.ForStmt:
+		return n.Body.List
+	case *ast.RangeStmt:
+		return n.Body.List
+	case *ast.CaseClause:
+		return n.Body
+	}
+	return nil
+}
+
+// ---- canonical encoding ----
+
+// encoder writes a state as bytes. Two states encode the same exactly when
+// they are the same state: objects are numbered in the order they are
+// first reached, so where an object sits in memory does not matter, but
+// which names share an object does.
+type encoder struct {
+	buf   []byte
+	ids   map[any]int
+	nodes map[ast.Node]int
+}
+
+func (e *encoder) byte(b byte) { e.buf = append(e.buf, b) }
+func (e *encoder) int(n int64) { e.buf = binary.AppendVarint(e.buf, n) }
+func (e *encoder) str(s string) {
+	e.int(int64(len(s)))
+	e.buf = append(e.buf, s...)
+}
+
+// seen reports whether obj was written before, writing a back-reference if so.
+func (e *encoder) seen(obj any) bool {
+	if id, ok := e.ids[obj]; ok {
+		e.byte('@')
+		e.int(int64(id))
+		return true
+	}
+	e.ids[obj] = len(e.ids)
+	return false
+}
+
+func (e *encoder) value(v Value) {
+	switch v := v.(type) {
+	case int64:
+		e.byte('i')
+		e.int(v)
+	case float64:
+		e.byte('f')
+		e.int(int64(math.Float64bits(v)))
+	case bool:
+		if v {
+			e.byte('T')
+		} else {
+			e.byte('F')
+		}
+	case string:
+		e.byte('s')
+		e.str(v)
+	case Nil, nil:
+		e.byte('n')
+	case SliceVal:
+		e.byte('l')
+		if v.Arr == nil {
+			e.byte('0')
+			return
+		}
+		e.int(int64(v.Off))
+		e.int(int64(v.Len))
+		e.int(int64(v.Cap))
+		if e.seen(v.Arr) {
+			return
+		}
+		e.int(int64(len(v.Arr.Elems)))
+		for _, x := range v.Arr.Elems {
+			e.value(x)
+		}
+	case *ArrayVal:
+		e.byte('a')
+		if e.seen(v) {
+			return
+		}
+		e.int(int64(len(v.Elems)))
+		for _, x := range v.Elems {
+			e.value(x)
+		}
+	case *MapObj:
+		e.byte('m')
+		if v == nil {
+			e.byte('0')
+			return
+		}
+		if e.seen(v) {
+			return
+		}
+		entries := v.SortedEntries()
+		e.int(int64(len(entries)))
+		for _, en := range entries {
+			e.value(en.Key)
+			e.value(en.Val)
+		}
+	case *StructVal:
+		e.byte('r')
+		if e.seen(v) {
+			return
+		}
+		for _, f := range v.Fields {
+			e.value(f)
+		}
+	case PtrVal:
+		e.byte('p')
+		if v.Target == nil {
+			e.byte('0')
+			return
+		}
+		e.value(v.Target)
+	case *ErrorObj:
+		e.byte('e')
+		if v == nil {
+			e.byte('0')
+			return
+		}
+		if e.seen(v) {
+			return
+		}
+		e.str(v.Msg)
+		e.value(v.Wrap)
+	case *MutexObj:
+		e.byte('x')
+		if e.seen(v) {
+			return
+		}
+		if v.Held {
+			e.byte('1')
+		} else {
+			e.byte('0')
+		}
+	case Tuple:
+		e.byte('t')
+		e.int(int64(len(v)))
+		for _, x := range v {
+			e.value(x)
+		}
+	default:
+		panic("encode: unknown value")
+	}
+}
+
+func (e *encoder) task(t *Task) {
+	e.int(int64(t.ID))
+	e.int(int64(t.Action))
+	e.int(int64(len(t.Args)))
+	for _, a := range t.Args {
+		e.value(a)
+	}
+	e.int(int64(len(t.Frames)))
+	for _, f := range t.Frames {
+		e.int(int64(f.Kind))
+		e.int(int64(e.nodes[f.Node]))
+		e.int(int64(f.PC))
+		e.int(int64(f.Idx))
+		e.int(int64(f.Clause))
+		e.str(f.Label)
+		e.value(f.RangeX)
+		e.int(int64(len(f.RangeKeys)))
+		for _, k := range f.RangeKeys {
+			e.value(k)
+		}
+		e.int(int64(len(f.Scopes)))
+		for _, sc := range f.Scopes {
+			e.int(int64(len(sc.Names)))
+			for i, n := range sc.Names {
+				e.str(n)
+				e.value(sc.Vals[i])
+			}
+		}
+	}
+	e.int(int64(len(t.Defers)))
+	for _, d := range t.Defers {
+		e.int(int64(e.nodes[d.Call]))
+		e.value(d.Fn.recv)
+		for _, a := range d.Args {
+			e.value(a)
+		}
+	}
+	if t.Waiting != nil {
+		e.byte('w')
+		e.value(t.Waiting)
+	} else {
+		e.byte('-')
+	}
+}
+
+// Encode returns the canonical bytes of a state.
+func (in *Interp) Encode(s *State) []byte {
+	e := &encoder{ids: map[any]int{}, nodes: in.m.NodeIDs, buf: make([]byte, 0, 64)}
+	for _, g := range s.Globals {
+		e.value(g)
+	}
+	e.int(int64(len(s.Tasks)))
+	for _, t := range s.Tasks {
+		e.task(t)
+	}
+	return e.buf
+}
+
+// EncodeGlobals encodes only the variables, for comparing what changed.
+func (in *Interp) EncodeGlobals(s *State) []byte {
+	e := &encoder{ids: map[any]int{}, nodes: in.m.NodeIDs}
+	for _, g := range s.Globals {
+		e.value(g)
+	}
+	return e.buf
+}
+
+// ---- cloning ----
+
+type cloner struct{ memo map[any]any }
+
+func (c *cloner) value(v Value) Value {
+	switch v := v.(type) {
+	case SliceVal:
+		if v.Arr == nil {
+			return v
+		}
+		if done, ok := c.memo[v.Arr]; ok {
+			v.Arr = done.(*ArrayObj)
+			return v
+		}
+		arr := &ArrayObj{Elems: make([]Value, len(v.Arr.Elems))}
+		c.memo[v.Arr] = arr
+		for i, x := range v.Arr.Elems {
+			arr.Elems[i] = c.value(x)
+		}
+		v.Arr = arr
+		return v
+	case *ArrayVal:
+		if done, ok := c.memo[v]; ok {
+			return done.(*ArrayVal)
+		}
+		out := &ArrayVal{Elems: make([]Value, len(v.Elems))}
+		c.memo[v] = out
+		for i, x := range v.Elems {
+			out.Elems[i] = c.value(x)
+		}
+		return out
+	case *MapObj:
+		if v == nil {
+			return v
+		}
+		if done, ok := c.memo[v]; ok {
+			return done.(*MapObj)
+		}
+		out := &MapObj{Entries: make(map[string]*MapEntry, len(v.Entries))}
+		c.memo[v] = out
+		for k, en := range v.Entries {
+			out.Entries[k] = &MapEntry{Key: c.value(en.Key), Val: c.value(en.Val)}
+		}
+		return out
+	case *StructVal:
+		if done, ok := c.memo[v]; ok {
+			return done.(*StructVal)
+		}
+		out := &StructVal{Type: v.Type, Fields: make([]Value, len(v.Fields))}
+		c.memo[v] = out
+		for i, x := range v.Fields {
+			out.Fields[i] = c.value(x)
+		}
+		return out
+	case PtrVal:
+		if v.Target == nil {
+			return v
+		}
+		return PtrVal{Target: c.value(v.Target).(*StructVal)}
+	case *ErrorObj:
+		if v == nil {
+			return v
+		}
+		if done, ok := c.memo[v]; ok {
+			return done.(*ErrorObj)
+		}
+		out := &ErrorObj{Msg: v.Msg}
+		c.memo[v] = out
+		out.Wrap = c.value(v.Wrap)
+		return out
+	case *MutexObj:
+		if done, ok := c.memo[v]; ok {
+			return done.(*MutexObj)
+		}
+		out := &MutexObj{Held: v.Held}
+		c.memo[v] = out
+		return out
+	case Tuple:
+		out := make(Tuple, len(v))
+		for i, x := range v {
+			out[i] = c.value(x)
+		}
+		return out
+	}
+	return v
+}
+
+func (c *cloner) values(vs []Value) []Value {
+	if vs == nil {
+		return nil
+	}
+	out := make([]Value, len(vs))
+	for i, v := range vs {
+		out[i] = c.value(v)
+	}
+	return out
+}
+
+func (c *cloner) task(t *Task) *Task {
+	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line}
+	var parent *Scope
+	for _, f := range t.Frames {
+		nf := &Frame{Kind: f.Kind, Node: f.Node, PC: f.PC, Label: f.Label, Idx: f.Idx,
+			Switch: f.Switch, Clause: f.Clause, RangeX: c.value(f.RangeX), RangeKeys: c.values(f.RangeKeys)}
+		for _, sc := range f.Scopes {
+			ns := &Scope{Parent: parent, Names: append([]string(nil), sc.Names...), Vals: c.values(sc.Vals)}
+			nf.Scopes = append(nf.Scopes, ns)
+			parent = ns
+		}
+		out.Frames = append(out.Frames, nf)
+	}
+	for _, d := range t.Defers {
+		fn := *d.Fn
+		fn.recv = c.value(fn.recv)
+		out.Defers = append(out.Defers, &Deferred{Call: d.Call, Fn: &fn, Args: c.values(d.Args)})
+	}
+	if t.Waiting != nil {
+		out.Waiting = c.value(t.Waiting).(*MutexObj)
+	}
+	return out
+}
+
+// Clone deep-copies a state, keeping which names share an object.
+func Clone(s *State) *State {
+	c := &cloner{memo: map[any]any{}}
+	out := &State{Globals: c.values(s.Globals)}
+	for _, t := range s.Tasks {
+		out.Tasks = append(out.Tasks, c.task(t))
+	}
+	return out
+}
+
+// TaskLabel names a task in a trace, e.g. Buy(2) [task 1].
+func (in *Interp) TaskLabel(t *Task) string {
+	return in.CallLabel(t.Action, t.Args) + " [task " + strconv.Itoa(t.ID) + "]"
+}
+
+// CallLabel formats an action call, e.g. Transfer("alice", "bob", 2).
+func (in *Interp) CallLabel(action int, args []Value) string {
+	var b strings.Builder
+	b.WriteString(in.m.Actions[action].Name)
+	b.WriteString("(")
+	for i, a := range args {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(Format(a))
+	}
+	b.WriteString(")")
+	return b.String()
+}

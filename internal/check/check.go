@@ -1,0 +1,394 @@
+// Package check explores every state of a model breadth-first, checks the
+// rules in each, and checks properties about the future on the state graph.
+package check
+
+import (
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/hunghg255/tla-go/internal/interp"
+	"github.com/hunghg255/tla-go/internal/model"
+)
+
+// Options of a check.
+type Options struct {
+	MaxStates     int  // stop after this many distinct states (default 1,000,000)
+	MaxTasks      int  // calls in flight at once (default 2)
+	CheckDeadlock bool // fail on a state where no action changes anything
+	StrictPanics  bool // fail on panics the model raises itself
+	Interp        interp.Options
+}
+
+// Kind is the verdict of a check.
+type Kind int
+
+const (
+	Pass Kind = iota
+	InvariantViolated
+	StepRuleViolated
+	RuntimeError
+	Panicked
+	Deadlock
+	PropertyViolated
+	MaxStates
+	Unsupported
+)
+
+// ExitCode returns the CLI exit code for a verdict, matching tla-py's.
+func (k Kind) ExitCode() int {
+	switch k {
+	case Pass:
+		return 0
+	case MaxStates:
+		return 2
+	case Unsupported:
+		return 3
+	case Deadlock:
+		return 11
+	case PropertyViolated:
+		return 13
+	}
+	return 12
+}
+
+// TraceStep is one state of a counterexample and the step that led to it.
+type TraceStep struct {
+	Label string
+	State *interp.State
+}
+
+// Result is what a check found.
+type Result struct {
+	Kind      Kind
+	Name      string // the rule or property
+	Message   string
+	Trace     []TraceStep
+	LoopTo    int    // liveness: 1-based state the behaviour loops back to (0: none)
+	LoopLabel string // the step that closes the loop
+	Stutter   bool   // liveness: the behaviour ends by stuttering forever
+
+	Generated, Distinct, Queue, Depth int
+	InitStates                         int
+	Elapsed                            time.Duration
+}
+
+type edge struct {
+	to     int32
+	action int32
+	key    string
+	label  string
+}
+
+// Checker runs one model check.
+type Checker struct {
+	m    *model.Model
+	in   *interp.Interp
+	opts Options
+
+	states []*interp.State
+	parent []int32
+	label  []string
+	depth  []int32
+	seen   map[[16]byte]int32
+	edges  [][]edge
+	cut    []bool // states the constraint stopped at
+
+	generated int
+	initCount int
+	rank      func(int32) int32 // liveness: how far a state is from the start
+}
+
+// New prepares a check.
+func New(m *model.Model, opts Options) *Checker {
+	if opts.MaxStates == 0 {
+		opts.MaxStates = 1_000_000
+	}
+	if opts.MaxTasks == 0 {
+		opts.MaxTasks = 2
+	}
+	return &Checker{m: m, in: interp.New(m, opts.Interp), opts: opts, seen: map[[16]byte]int32{}}
+}
+
+// Interp returns the interpreter the checker uses.
+func (c *Checker) Interp() *interp.Interp { return c.in }
+
+func (c *Checker) fingerprint(s *interp.State) [16]byte {
+	h := fnv.New128a()
+	h.Write(c.in.Encode(s))
+	var out [16]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// trace rebuilds the path from an initial state to state i.
+func (c *Checker) trace(i int32) []TraceStep {
+	var out []TraceStep
+	for ; i >= 0; i = c.parent[i] {
+		out = append(out, TraceStep{Label: c.label[i], State: c.states[i]})
+	}
+	for l, r := 0, len(out)-1; l < r; l, r = l+1, r-1 {
+		out[l], out[r] = out[r], out[l]
+	}
+	return out
+}
+
+func (c *Checker) result(kind Kind, name, msg string, trace []TraceStep) *Result {
+	return &Result{Kind: kind, Name: name, Message: msg, Trace: trace}
+}
+
+// checkRules evaluates the invariants in a state; nil means they hold.
+func (c *Checker) checkRules(i int32) *Result {
+	s := c.states[i]
+	for _, r := range c.m.Invariants {
+		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		if res := c.ruleError(err, r.Name, i, ""); res != nil {
+			return res
+		}
+		if b, ok := v.(bool); ok && !b {
+			return c.result(InvariantViolated, r.Name, fmt.Sprintf("Invariant %s is violated.", r.Name), c.trace(i))
+		}
+	}
+	return nil
+}
+
+func (c *Checker) ruleError(err error, name string, i int32, step string) *Result {
+	if err == nil {
+		return nil
+	}
+	var unsupported *interp.Unsupported
+	if errors.As(err, &unsupported) {
+		return c.result(Unsupported, name, err.Error(), nil)
+	}
+	tr := c.trace(i)
+	return c.result(RuntimeError, name, fmt.Sprintf("Evaluating %s failed: %v", name, err), tr)
+}
+
+func (c *Checker) constraintsHold(i int32) (bool, *Result) {
+	for _, r := range c.m.Constraints {
+		v, err := c.in.CallRule(r.Decl, c.states[i].Globals, nil)
+		if res := c.ruleError(err, r.Name, i, ""); res != nil {
+			return false, res
+		}
+		if b, ok := v.(bool); ok && !b {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *Checker) add(s *interp.State, parent int32, label string) (int32, bool) {
+	fp := c.fingerprint(s)
+	if i, ok := c.seen[fp]; ok {
+		return i, false
+	}
+	i := int32(len(c.states))
+	c.seen[fp] = i
+	c.states = append(c.states, s)
+	c.parent = append(c.parent, parent)
+	c.label = append(c.label, label)
+	d := int32(1)
+	if parent >= 0 {
+		d = c.depth[parent] + 1
+	}
+	c.depth = append(c.depth, d)
+	c.edges = append(c.edges, nil)
+	c.cut = append(c.cut, false)
+	return i, true
+}
+
+// Run explores the state graph.
+func (c *Checker) Run() *Result {
+	start := time.Now()
+	res := c.run()
+	res.InitStates = c.initCount
+	res.Elapsed = time.Since(start)
+	res.Generated = c.generated
+	res.Distinct = len(c.states)
+	for _, d := range c.depth {
+		if int(d) > res.Depth {
+			res.Depth = int(d)
+		}
+	}
+	return res
+}
+
+func (c *Checker) run() *Result {
+	inits, err := c.in.InitStates()
+	if err != nil {
+		var unsupported *interp.Unsupported
+		if errors.As(err, &unsupported) {
+			return c.result(Unsupported, "", err.Error(), nil)
+		}
+		return c.result(RuntimeError, "", "Computing the initial states failed: "+err.Error(), nil)
+	}
+	var combos [][][]interp.Value
+	for _, a := range c.m.Actions {
+		args, err := c.in.ArgCombos(a)
+		if err != nil {
+			return c.result(Unsupported, a.Name, err.Error(), nil)
+		}
+		combos = append(combos, args)
+	}
+	var queue []int32
+	for _, s := range inits {
+		c.generated++
+		i, isNew := c.add(s, -1, "Initial predicate")
+		if !isNew {
+			continue
+		}
+		if res := c.checkRules(i); res != nil {
+			return res
+		}
+		queue = append(queue, i)
+	}
+	c.initCount = len(c.states)
+	for head := 0; head < len(queue); head++ {
+		i := queue[head]
+		ok, res := c.constraintsHold(i)
+		if res != nil {
+			return res
+		}
+		if !ok {
+			c.cut[i] = true
+			continue
+		}
+		s := c.states[i]
+		sfp := c.fingerprint(s)
+		enabled := 0
+		try := func(step *interp.Step, err error) *Result {
+			if errors.Is(err, interp.ErrNotEnabled) {
+				return nil
+			}
+			if err != nil {
+				return c.stepError(i, err)
+			}
+			if len(step.Next.Tasks) > c.opts.MaxTasks {
+				return nil
+			}
+			if c.fingerprint(step.Next) == sfp {
+				return nil // a call that changes nothing is not a step
+			}
+			c.generated++
+			enabled++
+			for _, r := range c.m.StepRules {
+				v, err := c.in.CallRule(r.Decl, step.Next.Globals, s.Globals)
+				if err != nil || v == false {
+					tr := append(c.trace(i), TraceStep{Label: step.Label, State: step.Next})
+					if err != nil {
+						var unsupported *interp.Unsupported
+						if errors.As(err, &unsupported) {
+							return c.result(Unsupported, r.Name, err.Error(), nil)
+						}
+						return c.result(RuntimeError, r.Name, fmt.Sprintf("Evaluating %s failed: %v", r.Name, err), tr)
+					}
+					return c.result(StepRuleViolated, r.Name, fmt.Sprintf("Action property %s is violated.", r.Name), tr)
+				}
+			}
+			j, isNew := c.add(step.Next, i, step.Label)
+			c.edges[i] = append(c.edges[i], edge{to: j, action: int32(step.Action), key: step.Key, label: step.Label})
+			if isNew {
+				if res := c.checkRules(j); res != nil {
+					return res
+				}
+				if len(c.states) > c.opts.MaxStates {
+					return c.result(MaxStates, "", fmt.Sprintf("Stopped at %d distinct states (--max-states); the search is incomplete.", c.opts.MaxStates), nil)
+				}
+				queue = append(queue, j)
+			}
+			return nil
+		}
+		for a := range c.m.Actions {
+			for _, args := range combos[a] {
+				if res := try(c.in.Start(s, a, args)); res != nil {
+					res.Queue = len(queue) - head - 1
+					return res
+				}
+			}
+		}
+		for t := range s.Tasks {
+			if res := try(c.in.Resume(s, t)); res != nil {
+				res.Queue = len(queue) - head - 1
+				return res
+			}
+		}
+		if enabled == 0 && c.opts.CheckDeadlock {
+			res := c.result(Deadlock, "", "Deadlock reached.", c.trace(i))
+			res.Queue = len(queue) - head - 1
+			return res
+		}
+	}
+	res := c.checkProperties()
+	if res == nil {
+		res = c.result(Pass, "", "Model checking completed. No error has been found.", nil)
+	}
+	return res
+}
+
+func (c *Checker) stepError(i int32, err error) *Result {
+	var unsupported *interp.Unsupported
+	if errors.As(err, &unsupported) {
+		return c.result(Unsupported, "", err.Error(), nil)
+	}
+	var refusal *interp.Refusal
+	if errors.As(err, &refusal) {
+		if !c.opts.StrictPanics {
+			return nil
+		}
+		return c.result(Panicked, "", "A call panicked: "+err.Error(), c.trace(i))
+	}
+	return c.result(RuntimeError, "", "A call failed with a Go runtime error: "+err.Error(), c.trace(i))
+}
+
+// ---- printing ----
+
+// Print writes a result the way TLC and tla-py print theirs.
+func Print(w io.Writer, m *model.Model, in *interp.Interp, res *Result) {
+	if res.Kind == Pass {
+		fmt.Fprintln(w, res.Message)
+	} else {
+		fmt.Fprintln(w, "Error: "+res.Message)
+	}
+	if len(res.Trace) > 0 {
+		if res.Kind == PropertyViolated {
+			fmt.Fprintln(w, "Error: The following behavior constitutes a counter-example:")
+		} else {
+			fmt.Fprintln(w, "Error: The behavior up to this point is:")
+		}
+		for n, st := range res.Trace {
+			fmt.Fprintf(w, "State %d: <%s>\n", n+1, st.Label)
+			fmt.Fprint(w, FormatState(m, in, st.State))
+			fmt.Fprintln(w)
+		}
+		switch {
+		case res.Stutter:
+			fmt.Fprintf(w, "State %d: Stuttering\n", len(res.Trace)+1)
+		case res.LoopTo > 0:
+			fmt.Fprintf(w, "Back to state %d: <%s>\n", res.LoopTo, res.LoopLabel)
+		}
+	}
+	if res.Kind != Unsupported {
+		fmt.Fprintf(w, "%d states generated, %d distinct states found, %d states left on queue.\n", res.Generated, res.Distinct, res.Queue)
+		fmt.Fprintf(w, "The depth of the complete state graph search is %d.\n", res.Depth)
+		fmt.Fprintf(w, "Finished in %s.\n", res.Elapsed.Round(time.Millisecond))
+	}
+}
+
+// FormatState prints the variables of a state and the calls in flight.
+func FormatState(m *model.Model, in *interp.Interp, s *interp.State) string {
+	var b strings.Builder
+	for i, v := range m.Vars {
+		fmt.Fprintf(&b, "  %s = %s\n", v.Name, interp.Format(s.Globals[i]))
+	}
+	for _, t := range s.Tasks {
+		how := "paused"
+		if t.Waiting != nil {
+			how = "waiting for a mutex"
+		}
+		fmt.Fprintf(&b, "  (%s %s at line %d)\n", in.TaskLabel(t), how, t.Line)
+	}
+	return b.String()
+}

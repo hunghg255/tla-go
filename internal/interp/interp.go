@@ -1,0 +1,799 @@
+// Package interp runs a Go model: it evaluates the subset of Go a model
+// uses, one step at a time, on explicit, copyable states.
+package interp
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strconv"
+
+	"github.com/hunghg255/tla-go/internal/model"
+)
+
+// Options bound the values the checker tries.
+type Options struct {
+	IntMin, IntMax int64    // ints tried for an int parameter (default -3..3)
+	Strings        []string // strings tried (default "", "a", "b")
+	MaxLen         int      // longest slice or map tried (default 2)
+	StepLimit      int      // statements one call may run (default 1,000,000)
+}
+
+// Interp evaluates a model.
+type Interp struct {
+	m       *model.Model
+	opts    Options
+	globals []Value
+	old     []Value // the state before the step, for tla.Old
+	steps   int
+}
+
+// New makes an interpreter for a model.
+func New(m *model.Model, opts Options) *Interp {
+	if opts.IntMin == 0 && opts.IntMax == 0 {
+		opts.IntMin, opts.IntMax = -3, 3
+	}
+	if opts.Strings == nil {
+		opts.Strings = []string{"", "a", "b"}
+	}
+	if opts.MaxLen == 0 {
+		opts.MaxLen = 2
+	}
+	if opts.StepLimit == 0 {
+		opts.StepLimit = 1_000_000
+	}
+	return &Interp{m: m, opts: opts}
+}
+
+// Model returns the model the interpreter runs.
+func (in *Interp) Model() *model.Model { return in.m }
+
+// ---- errors ----
+
+// RuntimeError is an error Go itself would raise (index out of range, nil
+// map write, division by zero...). It is a bug in the model's code.
+type RuntimeError struct{ Pos, Msg string }
+
+func (e *RuntimeError) Error() string { return e.Pos + ": " + e.Msg }
+
+// Refusal is a panic the model raised itself, or a false tla.Assume. The
+// call is refused, as if it never happened.
+type Refusal struct{ Pos, Msg string }
+
+func (e *Refusal) Error() string { return e.Pos + ": panic: " + e.Msg }
+
+// Unsupported means the model uses Go that tla-go cannot run yet.
+type Unsupported struct{ Pos, Msg string }
+
+func (e *Unsupported) Error() string { return e.Pos + ": not supported: " + e.Msg }
+
+func (in *Interp) runtimeErr(n ast.Node, format string, args ...any) {
+	panic(&RuntimeError{in.m.Pos(n.Pos()), fmt.Sprintf(format, args...)})
+}
+
+func (in *Interp) unsupported(n ast.Node, format string, args ...any) {
+	panic(&Unsupported{in.m.Pos(n.Pos()), fmt.Sprintf(format, args...)})
+}
+
+// catch turns the interpreter's panics back into errors.
+func catch(err *error) {
+	if r := recover(); r != nil {
+		switch e := r.(type) {
+		case *RuntimeError:
+			*err = e
+		case *Refusal:
+			*err = e
+		case *Unsupported:
+			*err = e
+		default:
+			panic(r)
+		}
+	}
+}
+
+func (in *Interp) tick(n ast.Node) {
+	in.steps++
+	if in.steps > in.opts.StepLimit {
+		in.runtimeErr(n, "the call did not finish after %d statements; is there an endless loop?", in.opts.StepLimit)
+	}
+}
+
+// ---- types ----
+
+func (in *Interp) typeOf(e ast.Expr) types.Type {
+	if tv, ok := in.m.Info.Types[e]; ok {
+		return tv.Type
+	}
+	if id, ok := e.(*ast.Ident); ok {
+		if obj := in.m.Info.ObjectOf(id); obj != nil {
+			return obj.Type()
+		}
+	}
+	return nil
+}
+
+// Zero returns the zero value of a type.
+func (in *Interp) Zero(t types.Type, at ast.Node) Value {
+	if model.IsMutex(t) {
+		return &MutexObj{}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			return false
+		case u.Info()&types.IsString != 0:
+			return ""
+		case u.Info()&types.IsFloat != 0:
+			return float64(0)
+		case u.Info()&types.IsInteger != 0:
+			return int64(0)
+		case u.Kind() == types.UntypedNil:
+			return Nil{}
+		}
+	case *types.Struct:
+		sv := &StructVal{Type: t, Fields: make([]Value, u.NumFields())}
+		for i := range sv.Fields {
+			sv.Fields[i] = in.Zero(u.Field(i).Type(), at)
+		}
+		return sv
+	case *types.Array:
+		av := &ArrayVal{Elems: make([]Value, u.Len())}
+		for i := range av.Elems {
+			av.Elems[i] = in.Zero(u.Elem(), at)
+		}
+		return av
+	case *types.Slice:
+		return SliceVal{}
+	case *types.Map:
+		return (*MapObj)(nil)
+	case *types.Pointer:
+		return PtrVal{}
+	case *types.Interface:
+		return Nil{}
+	}
+	in.unsupported(at, "values of type %s", t)
+	return nil
+}
+
+func basicInfo(t types.Type) types.BasicInfo {
+	if t == nil {
+		return 0
+	}
+	if b, ok := t.Underlying().(*types.Basic); ok {
+		return b.Info()
+	}
+	return 0
+}
+
+func isUnsigned(t types.Type) bool { return basicInfo(t)&types.IsUnsigned != 0 }
+
+// wrap makes an int result overflow as the Go type does.
+func wrap(v int64, t types.Type) int64 {
+	b, ok := t.Underlying().(*types.Basic)
+	if !ok {
+		return v
+	}
+	switch b.Kind() {
+	case types.Int8:
+		return int64(int8(v))
+	case types.Int16:
+		return int64(int16(v))
+	case types.Int32:
+		return int64(int32(v))
+	case types.Uint8:
+		return int64(uint8(v))
+	case types.Uint16:
+		return int64(uint16(v))
+	case types.Uint32:
+		return int64(uint32(v))
+	}
+	return v
+}
+
+func (in *Interp) constValue(tv types.TypeAndValue) Value {
+	v := tv.Value
+	info := basicInfo(tv.Type)
+	switch v.Kind() {
+	case constant.Bool:
+		return constant.BoolVal(v)
+	case constant.String:
+		return constant.StringVal(v)
+	case constant.Int:
+		if info&types.IsFloat != 0 {
+			f, _ := constant.Float64Val(v)
+			return f
+		}
+		if i, ok := constant.Int64Val(v); ok {
+			return i
+		}
+		u, _ := constant.Uint64Val(v)
+		return int64(u)
+	case constant.Float:
+		if info&types.IsInteger != 0 {
+			i, _ := constant.Int64Val(constant.ToInt(v))
+			return i
+		}
+		f, _ := constant.Float64Val(v)
+		return f
+	}
+	return Nil{}
+}
+
+// ---- expressions ----
+
+func (in *Interp) evalBool(e ast.Expr, sc *Scope) bool {
+	b, ok := in.eval(e, sc).(bool)
+	if !ok {
+		in.unsupported(e, "expected a bool")
+	}
+	return b
+}
+
+func (in *Interp) evalInt(e ast.Expr, sc *Scope) int64 {
+	switch v := in.eval(e, sc).(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	}
+	in.unsupported(e, "expected an integer")
+	return 0
+}
+
+// eval evaluates an expression to one value. Struct and array values are
+// returned as stored, not copied: whoever stores them copies them.
+func (in *Interp) eval(e ast.Expr, sc *Scope) Value {
+	v := in.evalMulti(e, sc)
+	if t, ok := v.(Tuple); ok {
+		if len(t) == 0 {
+			in.unsupported(e, "a call without results used as a value")
+		}
+		return t[0]
+	}
+	return v
+}
+
+func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
+	if tv, ok := in.m.Info.Types[e]; ok && tv.Value != nil {
+		return in.constValue(tv)
+	}
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		return in.evalMulti(e.X, sc)
+	case *ast.Ident:
+		return in.evalIdent(e, sc)
+	case *ast.BasicLit:
+		return in.constValue(in.m.Info.Types[e])
+	case *ast.CompositeLit:
+		return in.compositeLit(e, in.typeOf(e), sc)
+	case *ast.UnaryExpr:
+		return in.unary(e, sc)
+	case *ast.BinaryExpr:
+		return in.binary(e, sc)
+	case *ast.CallExpr:
+		return in.call(e, sc)
+	case *ast.SelectorExpr:
+		return in.selector(e, sc)
+	case *ast.IndexExpr:
+		return in.index(e, sc, false)
+	case *ast.SliceExpr:
+		return in.slice(e, sc)
+	case *ast.StarExpr:
+		p, ok := in.eval(e.X, sc).(PtrVal)
+		if !ok {
+			in.unsupported(e, "dereferencing this pointer")
+		}
+		if p.Target == nil {
+			in.runtimeErr(e, "invalid memory address or nil pointer dereference")
+		}
+		return p.Target
+	case *ast.TypeAssertExpr:
+		in.unsupported(e, "type assertions")
+	case *ast.FuncLit:
+		in.unsupported(e, "function literals (closures)")
+	}
+	in.unsupported(e, "the expression %T", e)
+	return nil
+}
+
+func (in *Interp) evalIdent(id *ast.Ident, sc *Scope) Value {
+	obj := in.m.Info.Uses[id]
+	if obj == nil {
+		obj = in.m.Info.Defs[id]
+	}
+	switch o := obj.(type) {
+	case *types.Var:
+		if idx, ok := in.m.VarIndex[o]; ok {
+			return in.globals[idx]
+		}
+		if s, i := sc.lookup(id.Name); s != nil {
+			return s.Vals[i]
+		}
+		in.unsupported(id, "the variable %s is not in scope here", id.Name)
+	case *types.Nil:
+		return Nil{}
+	case *types.Const:
+		return in.constValue(types.TypeAndValue{Type: o.Type(), Value: o.Val()})
+	}
+	in.unsupported(id, "the name %s used as a value", id.Name)
+	return nil
+}
+
+func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
+	if e.Op == token.AND {
+		x := ast.Unparen(e.X)
+		if lit, ok := x.(*ast.CompositeLit); ok {
+			sv, ok := in.eval(lit, sc).(*StructVal)
+			if !ok {
+				in.unsupported(e, "pointers to values other than structs")
+			}
+			return PtrVal{Target: sv}
+		}
+		sv, ok := in.eval(x, sc).(*StructVal)
+		if !ok {
+			in.unsupported(e, "pointers to values other than structs")
+		}
+		return PtrVal{Target: sv}
+	}
+	v := in.eval(e.X, sc)
+	t := in.typeOf(e)
+	switch e.Op {
+	case token.NOT:
+		return !v.(bool)
+	case token.SUB:
+		switch v := v.(type) {
+		case int64:
+			return wrap(-v, t)
+		case float64:
+			return -v
+		}
+	case token.ADD:
+		return v
+	case token.XOR:
+		if i, ok := v.(int64); ok {
+			return wrap(^i, t)
+		}
+	}
+	in.unsupported(e, "the operator %s", e.Op)
+	return nil
+}
+
+func (in *Interp) binary(e *ast.BinaryExpr, sc *Scope) Value {
+	switch e.Op {
+	case token.LAND:
+		return in.evalBool(e.X, sc) && in.evalBool(e.Y, sc)
+	case token.LOR:
+		return in.evalBool(e.X, sc) || in.evalBool(e.Y, sc)
+	}
+	x := in.eval(e.X, sc)
+	y := in.eval(e.Y, sc)
+	return in.binop(e, e.Op, x, y, in.typeOf(e.X), in.typeOf(e))
+}
+
+// binop applies op to two values; xt is the operands' type and rt the result's.
+func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Type) Value {
+	switch op {
+	case token.EQL:
+		return equalValues(x, y)
+	case token.NEQ:
+		return !equalValues(x, y)
+	}
+	switch xv := x.(type) {
+	case int64:
+		yv, ok := y.(int64)
+		if !ok {
+			break
+		}
+		unsigned := isUnsigned(xt)
+		switch op {
+		case token.ADD:
+			return wrap(xv+yv, rt)
+		case token.SUB:
+			return wrap(xv-yv, rt)
+		case token.MUL:
+			return wrap(xv*yv, rt)
+		case token.QUO:
+			if yv == 0 {
+				in.runtimeErr(at, "integer divide by zero")
+			}
+			if unsigned {
+				return wrap(int64(uint64(xv)/uint64(yv)), rt)
+			}
+			return wrap(xv/yv, rt)
+		case token.REM:
+			if yv == 0 {
+				in.runtimeErr(at, "integer divide by zero")
+			}
+			if unsigned {
+				return wrap(int64(uint64(xv)%uint64(yv)), rt)
+			}
+			return wrap(xv%yv, rt)
+		case token.AND:
+			return xv & yv
+		case token.OR:
+			return xv | yv
+		case token.XOR:
+			return wrap(xv^yv, rt)
+		case token.AND_NOT:
+			return xv &^ yv
+		case token.SHL:
+			if yv < 0 {
+				in.runtimeErr(at, "negative shift amount")
+			}
+			return wrap(xv<<uint64(yv), rt)
+		case token.SHR:
+			if yv < 0 {
+				in.runtimeErr(at, "negative shift amount")
+			}
+			if unsigned {
+				return int64(uint64(xv) >> uint64(yv))
+			}
+			return xv >> uint64(yv)
+		case token.LSS, token.LEQ, token.GTR, token.GEQ:
+			c := 0
+			if unsigned {
+				switch {
+				case uint64(xv) < uint64(yv):
+					c = -1
+				case uint64(xv) > uint64(yv):
+					c = 1
+				}
+			} else {
+				c = compareValues(xv, yv)
+			}
+			return compareResult(op, c)
+		}
+	case float64:
+		yv, ok := y.(float64)
+		if !ok {
+			break
+		}
+		switch op {
+		case token.ADD:
+			return xv + yv
+		case token.SUB:
+			return xv - yv
+		case token.MUL:
+			return xv * yv
+		case token.QUO:
+			return xv / yv
+		case token.LSS:
+			return xv < yv
+		case token.LEQ:
+			return xv <= yv
+		case token.GTR:
+			return xv > yv
+		case token.GEQ:
+			return xv >= yv
+		}
+	case string:
+		yv, ok := y.(string)
+		if !ok {
+			break
+		}
+		switch op {
+		case token.ADD:
+			return xv + yv
+		case token.LSS, token.LEQ, token.GTR, token.GEQ:
+			return compareResult(op, compareValues(xv, yv))
+		}
+	}
+	in.unsupported(at, "the operator %s on %s and %s", op, Format(x), Format(y))
+	return nil
+}
+
+func compareResult(op token.Token, c int) bool {
+	switch op {
+	case token.LSS:
+		return c < 0
+	case token.LEQ:
+		return c <= 0
+	case token.GTR:
+		return c > 0
+	}
+	return c >= 0
+}
+
+func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Value {
+	if p, ok := t.Underlying().(*types.Pointer); ok { // &T elided in []*T{{...}}
+		sv, ok := in.compositeLit(e, p.Elem(), sc).(*StructVal)
+		if !ok {
+			in.unsupported(e, "pointers to values other than structs")
+		}
+		return PtrVal{Target: sv}
+	}
+	elemValue := func(x ast.Expr, et types.Type) Value {
+		if lit, ok := x.(*ast.CompositeLit); ok && lit.Type == nil {
+			return in.compositeLit(lit, et, sc)
+		}
+		return copyValue(in.eval(x, sc))
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		sv := in.Zero(t, e).(*StructVal)
+		for i, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				name := kv.Key.(*ast.Ident).Name
+				for j := 0; j < u.NumFields(); j++ {
+					if u.Field(j).Name() == name {
+						sv.Fields[j] = elemValue(kv.Value, u.Field(j).Type())
+					}
+				}
+				continue
+			}
+			sv.Fields[i] = elemValue(elt, u.Field(i).Type())
+		}
+		return sv
+	case *types.Slice, *types.Array:
+		var et types.Type
+		n := 0
+		if s, ok := u.(*types.Slice); ok {
+			et = s.Elem()
+		} else {
+			et = u.(*types.Array).Elem()
+			n = int(u.(*types.Array).Len())
+		}
+		var elems []Value
+		set := func(i int, v Value) {
+			for len(elems) <= i {
+				elems = append(elems, in.Zero(et, e))
+			}
+			elems[i] = v
+		}
+		next := 0
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				next = int(in.evalInt(kv.Key, sc))
+				set(next, elemValue(kv.Value, et))
+			} else {
+				set(next, elemValue(elt, et))
+			}
+			next++
+		}
+		if _, ok := u.(*types.Array); ok {
+			for len(elems) < n {
+				elems = append(elems, in.Zero(et, e))
+			}
+			return &ArrayVal{Elems: elems}
+		}
+		if elems == nil {
+			elems = []Value{}
+		}
+		return SliceVal{Arr: &ArrayObj{Elems: elems}, Len: len(elems), Cap: len(elems)}
+	case *types.Map:
+		m := newMap()
+		for _, elt := range e.Elts {
+			kv := elt.(*ast.KeyValueExpr)
+			k := elemValue(kv.Key, u.Key())
+			m.Entries[keyString(k)] = &MapEntry{Key: k, Val: elemValue(kv.Value, u.Elem())}
+		}
+		return m
+	}
+	in.unsupported(e, "composite literals of type %s", t)
+	return nil
+}
+
+func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
+	if sel, ok := in.m.Info.Selections[e]; ok && sel.Kind() == types.FieldVal {
+		v := in.eval(e.X, sc)
+		for _, idx := range sel.Index() {
+			v = in.field(e, v, idx)
+		}
+		return v
+	}
+	if id, ok := e.X.(*ast.Ident); ok {
+		if _, ok := in.m.Info.Uses[id].(*types.PkgName); ok {
+			in.unsupported(e, "%s.%s", id.Name, e.Sel.Name)
+		}
+	}
+	in.unsupported(e, "method values (a method used without calling it)")
+	return nil
+}
+
+func (in *Interp) field(at ast.Node, v Value, idx int) Value {
+	if p, ok := v.(PtrVal); ok {
+		if p.Target == nil {
+			in.runtimeErr(at, "invalid memory address or nil pointer dereference")
+		}
+		v = p.Target
+	}
+	sv, ok := v.(*StructVal)
+	if !ok {
+		in.unsupported(at, "a field of %s", Format(v))
+	}
+	return sv.Fields[idx]
+}
+
+func (in *Interp) index(e *ast.IndexExpr, sc *Scope, commaOK bool) Value {
+	x := in.eval(e.X, sc)
+	switch xv := x.(type) {
+	case *MapObj:
+		k := in.eval(e.Index, sc)
+		var entry *MapEntry
+		if xv != nil {
+			entry = xv.Entries[keyString(k)]
+		}
+		var v Value
+		if entry != nil {
+			v = entry.Val
+		} else {
+			v = in.Zero(in.typeOf(e), e)
+		}
+		if commaOK {
+			return Tuple{v, entry != nil}
+		}
+		return v
+	case PtrVal:
+		in.unsupported(e, "indexing through a pointer")
+	}
+	i := in.evalInt(e.Index, sc)
+	switch xv := x.(type) {
+	case SliceVal:
+		if i < 0 || i >= int64(xv.Len) {
+			in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+		}
+		return xv.Arr.Elems[xv.Off+int(i)]
+	case *ArrayVal:
+		if i < 0 || i >= int64(len(xv.Elems)) {
+			in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+		}
+		return xv.Elems[i]
+	case string:
+		if i < 0 || i >= int64(len(xv)) {
+			in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv))
+		}
+		return int64(xv[i])
+	}
+	in.unsupported(e, "indexing %s", Format(x))
+	return nil
+}
+
+func (in *Interp) slice(e *ast.SliceExpr, sc *Scope) Value {
+	x := in.eval(e.X, sc)
+	bound := func(b ast.Expr, def int) int {
+		if b == nil {
+			return def
+		}
+		return int(in.evalInt(b, sc))
+	}
+	switch xv := x.(type) {
+	case string:
+		lo, hi := bound(e.Low, 0), bound(e.High, len(xv))
+		if lo < 0 || hi > len(xv) || lo > hi {
+			in.runtimeErr(e, "slice bounds out of range [%d:%d] with length %d", lo, hi, len(xv))
+		}
+		return xv[lo:hi]
+	case SliceVal:
+		lo, hi, max := bound(e.Low, 0), bound(e.High, xv.Len), bound(e.Max, xv.Cap)
+		if lo < 0 || hi < lo || max < hi || max > xv.Cap {
+			in.runtimeErr(e, "slice bounds out of range [%d:%d:%d] with capacity %d", lo, hi, max, xv.Cap)
+		}
+		if xv.Arr == nil {
+			return xv
+		}
+		return SliceVal{Arr: xv.Arr, Off: xv.Off + lo, Len: hi - lo, Cap: max - lo}
+	case *ArrayVal:
+		lo, hi := bound(e.Low, 0), bound(e.High, len(xv.Elems))
+		if lo < 0 || hi < lo || hi > len(xv.Elems) {
+			in.runtimeErr(e, "slice bounds out of range [%d:%d] with length %d", lo, hi, len(xv.Elems))
+		}
+		in.unsupported(e, "slicing an array (it would share the array's storage)")
+	}
+	in.unsupported(e, "slicing %s", Format(x))
+	return nil
+}
+
+// ---- storing ----
+
+// setSlot stores v in a variable, element or field. A struct or array is
+// copied into the existing storage, so pointers to it see the new value.
+func setSlot(slot *Value, v Value) {
+	switch old := (*slot).(type) {
+	case *StructVal:
+		if nv, ok := v.(*StructVal); ok && nv != old {
+			c := copyValue(nv).(*StructVal)
+			copy(old.Fields, c.Fields)
+			return
+		}
+	case *ArrayVal:
+		if nv, ok := v.(*ArrayVal); ok && nv != old {
+			c := copyValue(nv).(*ArrayVal)
+			copy(old.Elems, c.Elems)
+			return
+		}
+	}
+	*slot = copyValue(v)
+}
+
+// store assigns v to the place e names.
+func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
+	switch e := e.(type) {
+	case *ast.ParenExpr:
+		in.store(e.X, sc, v)
+	case *ast.Ident:
+		if e.Name == "_" {
+			return
+		}
+		obj := in.m.Info.ObjectOf(e)
+		if gv, ok := obj.(*types.Var); ok {
+			if idx, ok := in.m.VarIndex[gv]; ok {
+				setSlot(&in.globals[idx], v)
+				return
+			}
+		}
+		s, i := sc.lookup(e.Name)
+		if s == nil {
+			in.unsupported(e, "assigning to %s", e.Name)
+		}
+		setSlot(&s.Vals[i], v)
+	case *ast.IndexExpr:
+		x := in.eval(e.X, sc)
+		switch xv := x.(type) {
+		case *MapObj:
+			if xv == nil {
+				in.runtimeErr(e, "assignment to entry in nil map")
+			}
+			k := copyValue(in.eval(e.Index, sc))
+			key := keyString(k)
+			if entry, ok := xv.Entries[key]; ok {
+				setSlot(&entry.Val, v)
+			} else {
+				xv.Entries[key] = &MapEntry{Key: k, Val: copyValue(v)}
+			}
+			return
+		case SliceVal:
+			i := in.evalInt(e.Index, sc)
+			if i < 0 || i >= int64(xv.Len) {
+				in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+			}
+			setSlot(&xv.Arr.Elems[xv.Off+int(i)], v)
+			return
+		case *ArrayVal:
+			i := in.evalInt(e.Index, sc)
+			if i < 0 || i >= int64(len(xv.Elems)) {
+				in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+			}
+			setSlot(&xv.Elems[i], v)
+			return
+		}
+		in.unsupported(e, "assigning into %s", Format(x))
+	case *ast.SelectorExpr:
+		sel, ok := in.m.Info.Selections[e]
+		if !ok || sel.Kind() != types.FieldVal {
+			in.unsupported(e, "assigning to %s", e.Sel.Name)
+		}
+		v0 := in.eval(e.X, sc)
+		path := sel.Index()
+		for _, idx := range path[:len(path)-1] {
+			v0 = in.field(e, v0, idx)
+		}
+		if p, ok := v0.(PtrVal); ok {
+			if p.Target == nil {
+				in.runtimeErr(e, "invalid memory address or nil pointer dereference")
+			}
+			v0 = p.Target
+		}
+		sv, ok := v0.(*StructVal)
+		if !ok {
+			in.unsupported(e, "assigning a field of %s", Format(v0))
+		}
+		setSlot(&sv.Fields[path[len(path)-1]], v)
+	case *ast.StarExpr:
+		p, ok := in.eval(e.X, sc).(PtrVal)
+		if !ok {
+			in.unsupported(e, "assigning through this pointer")
+		}
+		if p.Target == nil {
+			in.runtimeErr(e, "invalid memory address or nil pointer dereference")
+		}
+		var slot Value = p.Target
+		setSlot(&slot, v)
+	default:
+		in.unsupported(e, "assigning to %T", e)
+	}
+}
+
+func itoa(i int) string { return strconv.Itoa(i) }
