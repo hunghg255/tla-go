@@ -60,7 +60,17 @@ expressions (`T.M`), action parameters of function type (there is no set
 of every function to try), interfaces other than `error` (and type
 switches and assertions), generics (generic functions are skipped),
 `goto`, calls to packages other than those listed above (including your
-own packages), `sync.WaitGroup`, `sync.RWMutex`, `time`, `math/rand`.
+own packages), `sync.WaitGroup`, `sync.RWMutex`, timers and the rest of
+`time` beyond the clock (below), `math/rand`.
+
+## Time
+
+`time.Now`, `Since`, `Until`, `Sleep`, `time.Time` and `time.Duration`
+run on a logical clock that tla-go moves: see [Logical time](time.md). The
+methods of `Time` and `Duration` are the time package's own. `time.After`,
+timers, `time.Unix`, `time.Date`, `AddDate`, `Format` and `Parse` are not
+supported yet. The TLA+ translator takes durations (they are ints) but not
+the clock or `time.Time`.
 
 ## TLA+ translator
 
@@ -78,7 +88,9 @@ The translator covers what the native engine does, except:
   `slices` and `sort` functions;
 - function values (closures, functions kept in variables or fields);
 - `func init()`;
-- integer overflow (TLA+ integers don't wrap).
+- the logical clock and `time.Time` (durations are ints and translate);
+- integer overflow (TLA+ integers don't wrap), and constants beyond 32
+  bits (TLC's integers are 32 bits).
 
 How Go maps to TLA+: structs are records, slices and arrays are sequences,
 maps are functions (`MapGet`, `MapSet`, `MapDel`), integer `/` and `%` are

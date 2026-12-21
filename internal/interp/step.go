@@ -9,6 +9,7 @@ import (
 	"strconv"
 
 	"github.com/hunghg255/tla-go/internal/model"
+	"time"
 )
 
 // ---- domains: the values the checker tries ----
@@ -200,6 +201,7 @@ func (in *Interp) InitStates() (out []*State, err error) {
 		}
 		in.globals = s.Globals
 		in.steps = 0
+		in.clock = 0
 		for _, init := range in.m.Info.InitOrder {
 			idx, ok := in.m.VarIndex[init.Lhs[0]]
 			if !ok {
@@ -244,6 +246,7 @@ type Call struct {
 	Args   []Value
 	TaskID int  // the task the call became or resumed; 0 if it finished at once
 	Resume bool // a resume of task TaskID
+	Tick   bool // time passed; no call
 }
 
 // ErrNotEnabled means the step cannot be taken (a waiting task whose mutex
@@ -271,6 +274,7 @@ func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err err
 	in.globals = next.Globals
 	in.old = nil
 	in.steps = 0
+	in.clock = s.Clock
 	a := in.m.Actions[action]
 	if a.MaxCalls > 0 && s.Calls[action] >= a.MaxCalls {
 		return nil, ErrNotEnabled
@@ -297,13 +301,18 @@ func (in *Interp) Resume(s *State, i int) (step *Step, err error) {
 	if w := s.Tasks[i].Waiting; w != nil && w.Held {
 		return nil, ErrNotEnabled
 	}
+	if u := s.Tasks[i].Until; !u.IsZero() && in.Now(s).Before(u) {
+		return nil, ErrNotEnabled // still asleep
+	}
 	defer catch(&err)
 	next := Clone(s)
 	t := next.Tasks[i]
 	t.Waiting = nil
+	t.Until = time.Time{}
 	in.globals = next.Globals
 	in.old = nil
 	in.steps = 0
+	in.clock = s.Clock
 	call := in.CallLabel(t.Action, t.Args)
 	label := in.m.Actions[t.Action].Name + "() resumes [task " + strconv.Itoa(t.ID) + "]"
 	if len(t.Args) > 0 {

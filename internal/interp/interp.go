@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/hunghg255/tla-go/internal/model"
+	"time"
 )
 
 // Options bound the values the checker tries.
@@ -19,16 +20,24 @@ type Options struct {
 	Strings        []string // strings tried (default "", "a", "b")
 	MaxLen         int      // longest slice or map tried (default 2)
 	StepLimit      int      // statements one call may run (default 1,000,000)
+
+	// The logical clock, for models that use package time: each "time
+	// passes" step moves it ClockStep (default 1s), at most MaxClockSteps
+	// times in a behavior (0 means the default, 3; below 0, never).
+	ClockStep     time.Duration
+	MaxClockSteps int
 }
 
 // Interp evaluates a model.
 type Interp struct {
-	m       *model.Model
-	opts    Options
-	globals []Value
-	old     []Value // the state before the step, for tla.Old
-	steps   int
-	free    map[*ast.FuncLit][]string // freeVars, worked out once per literal
+	m        *model.Model
+	opts     Options
+	globals  []Value
+	old      []Value // the state before the step, for tla.Old
+	steps    int
+	free     map[*ast.FuncLit][]string // freeVars, worked out once per literal
+	clock    int                       // the clock of the state being run
+	oldClock int                       // and of the state before the step, for tla.Old
 }
 
 // New makes an interpreter for a model.
@@ -44,6 +53,15 @@ func New(m *model.Model, opts Options) *Interp {
 	}
 	if opts.StepLimit == 0 {
 		opts.StepLimit = 1_000_000
+	}
+	if opts.ClockStep <= 0 {
+		opts.ClockStep = time.Second
+	}
+	switch {
+	case opts.MaxClockSteps == 0:
+		opts.MaxClockSteps = 3
+	case opts.MaxClockSteps < 0:
+		opts.MaxClockSteps = 0
 	}
 	return &Interp{m: m, opts: opts, free: map[*ast.FuncLit][]string{}}
 }
@@ -136,6 +154,9 @@ func (in *Interp) typeOf(e ast.Expr) types.Type {
 func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	if model.IsMutex(t) {
 		return &MutexObj{}
+	}
+	if model.IsTime(t) {
+		return TimeVal{}
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:

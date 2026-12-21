@@ -22,6 +22,7 @@ type Options struct {
 	CheckDeadlock bool     // fail on a state where no action changes anything
 	StrictPanics  bool     // fail on panics the model raises itself
 	Expect        []string // error variables any action's panic may carry, even with StrictPanics
+	FairClock     bool     // "time passes" is weakly fair: a behavior does not stop while time can pass
 	Interp        interp.Options
 }
 
@@ -76,7 +77,7 @@ type Result struct {
 
 	FailedCall  *interp.Call // the call that crashed after the last state
 	FailedLabel string
-	Notes       []string // --replay: the steps it skipped
+	Notes       []string // lines printed after the verdict: steps --replay skipped, hints
 
 	Generated, Distinct, Queue, Depth int
 	InitStates                        int
@@ -154,7 +155,7 @@ func (c *Checker) result(kind Kind, name, msg string, trace []TraceStep) *Result
 func (c *Checker) checkRules(i int32) *Result {
 	s := c.states[i]
 	for _, r := range c.m.Invariants {
-		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		v, err := c.in.CallRule(r.Decl, s, nil)
 		if res := c.ruleError(err, r.Name, i, ""); res != nil {
 			return res
 		}
@@ -194,7 +195,7 @@ func (c *Checker) traceTo(s *interp.State, parent int32, label string) []TraceSt
 // constraintsHoldIn evaluates the //tla:constraint functions in a state.
 func (c *Checker) constraintsHoldIn(s *interp.State, parent int32, label string) (bool, *Result) {
 	for _, r := range c.m.Constraints {
-		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		v, err := c.in.CallRule(r.Decl, s, nil)
 		if err != nil {
 			res := c.ruleError(err, r.Name, 0, "")
 			if res.Kind != Unsupported {
@@ -212,7 +213,7 @@ func (c *Checker) constraintsHoldIn(s *interp.State, parent int32, label string)
 // checkRulesIn checks the invariants in a state the constraint rejected.
 func (c *Checker) checkRulesIn(s *interp.State, parent int32, label string) *Result {
 	for _, r := range c.m.Invariants {
-		v, err := c.in.CallRule(r.Decl, s.Globals, nil)
+		v, err := c.in.CallRule(r.Decl, s, nil)
 		if err != nil {
 			res := c.ruleError(err, r.Name, 0, "")
 			if res.Kind != Unsupported {
@@ -326,7 +327,7 @@ func (c *Checker) run() *Result {
 			c.generated++
 			enabled++
 			for _, r := range c.m.StepRules {
-				v, err := c.in.CallRule(r.Decl, step.Next.Globals, s.Globals)
+				v, err := c.in.CallRule(r.Decl, step.Next, s)
 				if err != nil || v == false {
 					tr := append(c.trace(i), TraceStep{Label: step.Label, State: step.Next, Call: step.Call})
 					if err != nil {
@@ -391,9 +392,19 @@ func (c *Checker) run() *Result {
 				return failed(res, &interp.Call{Action: task.Action, Args: task.Args, TaskID: task.ID, Resume: true})
 			}
 		}
+		curAction = -1
+		if res := try(c.in.Tick(s)); res != nil {
+			return res
+		}
 		if enabled == 0 && c.opts.CheckDeadlock {
 			res := c.result(Deadlock, "", "Deadlock reached.", c.trace(i))
 			res.Queue = len(queue) - head - 1
+			for _, t := range s.Tasks {
+				if !t.Until.IsZero() {
+					res.Notes = append(res.Notes, fmt.Sprintf("%s sleeps until %s, past the end of the clock (%d steps of %s): this deadlock may only be the clock's limit; raise --max-clock-steps or --clock-step.",
+						c.in.TaskLabel(t), interp.FormatTime(t.Until), c.in.MaxClockSteps(), c.in.ClockStep()))
+				}
+			}
 			return res
 		}
 	}
@@ -482,10 +493,16 @@ func FormatState(m *model.Model, in *interp.Interp, s *interp.State) string {
 	for i, v := range m.Vars {
 		fmt.Fprintf(&b, "  %s = %s\n", v.Name, interp.Format(s.Globals[i]))
 	}
+	if m.TimeUse != nil {
+		fmt.Fprintf(&b, "  time = %s\n", interp.FormatTime(in.Now(s)))
+	}
 	for _, t := range s.Tasks {
 		how := "paused"
 		if t.Waiting != nil {
 			how = "waiting for a mutex"
+		}
+		if !t.Until.IsZero() {
+			how = "in time.Sleep until " + interp.FormatTime(t.Until) + ","
 		}
 		fmt.Fprintf(&b, "  (%s %s at line %d)\n", in.TaskLabel(t), how, t.Line)
 	}

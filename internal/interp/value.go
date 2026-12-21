@@ -161,6 +161,8 @@ func writeKey(b *strings.Builder, v Value) {
 		b.WriteString("]")
 	case PtrVal:
 		fmt.Fprintf(b, "p%p", v.Target)
+	case TimeVal:
+		writeTimeKey(b, v.T)
 	case *ErrorObj:
 		fmt.Fprintf(b, "e%p", v)
 	default:
@@ -172,6 +174,10 @@ func writeKey(b *strings.Builder, v Value) {
 // structs and arrays field by field.
 func compareValues(a, b Value) int {
 	switch a := a.(type) {
+	case TimeVal:
+		if bv, ok := b.(TimeVal); ok {
+			return a.T.Compare(bv.T)
+		}
 	case int64:
 		if bv, ok := b.(int64); ok {
 			switch {
@@ -414,6 +420,8 @@ func format(b *strings.Builder, v Value) {
 	case *FuncVal:
 		b.WriteString("func ")
 		b.WriteString(v.Name())
+	case TimeVal:
+		b.WriteString(FormatTime(v.T))
 	case Tuple:
 		b.WriteString("(")
 		for i, e := range v {

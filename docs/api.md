@@ -56,6 +56,9 @@ does both (`--engine tlc`, and the replay after each violation).
 | `CheckDeadlock` | Fail on a state where no action changes anything |
 | `StrictPanics` | Fail on panics the model raises itself |
 | `Expect` | Error variables a panic may carry without failing, with `StrictPanics` |
+| `ClockStep` | How far one "time passes" step moves the clock (default 1s; see [Logical time](time.md)) |
+| `MaxClockSteps` | How often time may pass in a behavior (0 means the default, 3; below 0, never) |
+| `FairClock` | Time passing is weakly fair, for properties |
 
 | `Result` field | What it holds |
 | --- | --- |
@@ -71,7 +74,9 @@ does both (`--engine tlc`, and the replay after each violation).
 
 Each `Step` has the `Action` that led to it (`""` for the initial state),
 the `Label` the trace prints, the `State` (each variable's value, formatted
-as the trace prints it) and the `Tasks` in flight.
+as the trace prints it), the `Tasks` in flight and, for a model that reads
+the clock, its's `Time` (`start+2s`). A step where time passes
+has `Action` `""` and a `Label` such as `time passes to start+2s`.
 
 ## `Run`
 

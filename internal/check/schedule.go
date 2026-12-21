@@ -18,7 +18,8 @@ import (
 //	init 0; Transfer("alice", "bob", -3); resume 1
 //
 // "init K" picks the K-th initial state (0 when left out), a call starts
-// an action with those arguments, and "resume N" resumes [task N].
+// an action with those arguments, "resume N" resumes [task N], and "tick"
+// lets time pass one clock step.
 
 // Schedule writes res's trace, and the call that failed, as a schedule.
 func (c *Checker) Schedule(res *Result) string {
@@ -36,6 +37,10 @@ func (c *Checker) Schedule(res *Result) string {
 		}
 	}
 	write := func(call *interp.Call) {
+		if call.Tick {
+			parts = append(parts, "tick")
+			return
+		}
 		if call.Resume {
 			parts = append(parts, "resume "+strconv.Itoa(call.TaskID))
 		} else {
@@ -100,7 +105,13 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 		var err error
 		var call *interp.Call
 		var label string
-		if rest, ok := strings.CutPrefix(text, "resume "); ok {
+		if text == "tick" {
+			call = &interp.Call{Tick: true}
+			step, err = c.in.Tick(s)
+			if err == nil {
+				label = step.Label
+			}
+		} else if rest, ok := strings.CutPrefix(text, "resume "); ok {
 			id, convErr := strconv.Atoi(strings.TrimSpace(rest))
 			for t, task := range s.Tasks {
 				if convErr == nil && task.ID == id {
@@ -148,7 +159,7 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 		j := c.push(step.Next, i, step.Label)
 		c.pendingCall = nil
 		for _, r := range c.m.StepRules {
-			v, err := c.in.CallRule(r.Decl, step.Next.Globals, s.Globals)
+			v, err := c.in.CallRule(r.Decl, step.Next, s)
 			if err != nil {
 				return c.ruleError(err, r.Name, j, ""), nil
 			}

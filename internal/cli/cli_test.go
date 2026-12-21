@@ -147,13 +147,32 @@ func TestBadOptions(t *testing.T) {
 	bank := filepath.Join("..", "..", "examples", "bank", "bank.go")
 	for _, args := range [][]string{{}, {"--max-states"}, {"--engine", "jvm", "x.go"}, {"--int-range", "3..1", "x.go"},
 		{"-workers", "2", bank}, {"--engine", "tlc", "-continue", bank}, {"--expect", "ErrNope", bank},
-		{"--replay", "Deposit(1)", bank}} {
+		{"--replay", "Deposit(1)", bank}, {"--clock-step", "0s", bank}, {"--clock-step", "soon", bank},
+		{"--max-clock-steps", "-1", bank}} {
 		if _, code := run(args...); code != 1 {
 			t.Errorf("%v: exit %d, want 1", args, code)
 		}
 	}
 	if _, code := run("--help"); code != 0 {
 		t.Errorf("--help: exit %d", code)
+	}
+}
+
+// The clock line says how time moves, and a schedule can let time pass.
+func TestClock(t *testing.T) {
+	lease := filepath.Join("..", "..", "testdata", "models", "clock_lease.go")
+	out, code := run("--clock-step", "500ms", "--max-clock-steps", "6", "--replay", "Acquire(\"a\"); Work(\"a\"); tick; tick; tick; resume 1; tick", lease)
+	if code != 12 {
+		t.Fatalf("exit %d, want 12\n%s", code, out)
+	}
+	for _, want := range []string{"time passes in steps of 500ms, at most 6 times", "<time passes to start+2s>", "time = start+1.5s", "Replayed on the compiled Go code"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("want %q in\n%s", want, out)
+		}
+	}
+	out, _ = run("--check-deadlock", filepath.Join("..", "..", "testdata", "models", "clock_sleep.go"))
+	if !strings.Contains(out, "past the end of the clock") {
+		t.Errorf("want the note on the clock's limit in\n%s", out)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/hunghg255/tla-go/internal/interp"
 	"github.com/hunghg255/tla-go/internal/model"
 	"github.com/hunghg255/tla-go/internal/replay"
+	"time"
 )
 
 const usage = `tla-go: find the bugs your Go tests miss.
@@ -43,6 +44,12 @@ Options:
   --int-range A..B    ints tried for int parameters (default -3..3)
   --strings a,b,...   strings tried for string parameters (default "",a,b)
   --max-len N         longest slice or map tried (default 2)
+  --clock-step D      for a model that reads the clock (time.Now, Sleep): how
+                      far one "time passes" step moves it (default 1s)
+  --max-clock-steps N how often time may pass in one behavior (default 3;
+                      0: time never passes)
+  --fair-clock        time passing is weakly fair: for properties, a
+                      behavior does not stop while time can still pass
   --engine E          native (default): run the Go model directly;
                       tlc: translate to TLA+ and check with TLC, then
                       cross-check the verdict against the native engine
@@ -118,6 +125,21 @@ func parseArgs(args []string) (*options, error) {
 			err = intOpt(&o.check.MaxTasks)
 		case "--max-len":
 			err = intOpt(&o.check.Interp.MaxLen)
+		case "--fair-clock":
+			o.check.FairClock = true
+		case "--max-clock-steps":
+			if err = intOpt(&o.check.Interp.MaxClockSteps); err == nil && o.check.Interp.MaxClockSteps == 0 {
+				o.check.Interp.MaxClockSteps = -1 // never
+			}
+		case "--clock-step":
+			var v string
+			if v, err = get(); err == nil {
+				d, perr := time.ParseDuration(v)
+				if perr != nil || d <= 0 {
+					err = fmt.Errorf("--clock-step needs a duration above zero, such as 1s or 500ms, not %q", v)
+				}
+				o.check.Interp.ClockStep = d
+			}
 		case "--check-deadlock":
 			o.check.CheckDeadlock = true
 		case "--no-replay":
@@ -319,7 +341,7 @@ func checkModel(o *options, files []string, stdout, stderr io.Writer) int {
 func checkNative(o *options, m *model.Model, stdout io.Writer) int {
 	c := check.New(m, o.check)
 	res := c.Run()
-	header(stdout, m, res)
+	header(stdout, m, c.Interp(), res)
 	check.Print(stdout, m, c.Interp(), res)
 	return replayTrace(o, m, c, res, stdout)
 }
@@ -332,7 +354,7 @@ func checkSchedule(o *options, m *model.Model, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "tla-go: --replay:", err)
 		return 1
 	}
-	header(stdout, m, res)
+	header(stdout, m, c.Interp(), res)
 	check.Print(stdout, m, c.Interp(), res)
 	return replayTrace(o, m, c, res, stdout)
 }
@@ -376,10 +398,22 @@ func replayTrace(o *options, m *model.Model, c *check.Checker, res *check.Result
 	return code
 }
 
-func header(w io.Writer, m *model.Model, res *check.Result) {
+func header(w io.Writer, m *model.Model, in *interp.Interp, res *check.Result) {
 	rules := len(m.Invariants) + len(m.StepRules)
 	fmt.Fprintf(w, "Checking %s: %d state variables, %d actions, %d invariants and checks, %d properties, %d initial states.\n",
 		m.Name, len(m.Vars), len(m.Actions), rules, len(m.Properties), res.InitStates)
+	if m.TimeUse != nil {
+		fmt.Fprintln(w, clockLine(in))
+	}
+}
+
+// clockLine says how the logical clock moves.
+func clockLine(in *interp.Interp) string {
+	if in.MaxClockSteps() == 0 {
+		return "The clock starts at " + interp.Epoch.Format(time.RFC3339) + " (start) and time never passes (--max-clock-steps 0)."
+	}
+	return fmt.Sprintf("The clock starts at %s (start); time passes in steps of %s, at most %d times (--clock-step, --max-clock-steps).",
+		interp.Epoch.Format(time.RFC3339), in.ClockStep(), in.MaxClockSteps())
 }
 
 func explain(files []string, stdout, stderr io.Writer) int {
@@ -392,6 +426,7 @@ func explain(files []string, stdout, stderr io.Writer) int {
 		File      string   `json:"file"`
 		State     []string `json:"state"`
 		Functions []fn     `json:"functions"`
+		Clock     string   `json:"clock,omitempty"`
 		Error     string   `json:"error,omitempty"`
 	}
 	var out []report
@@ -412,6 +447,9 @@ func explain(files []string, stdout, stderr io.Writer) int {
 			r.State = append(r.State, desc)
 		}
 		in := interp.New(m, interp.Options{})
+		if m.TimeUse != nil {
+			r.Clock = clockLine(in)
+		}
 		for _, a := range m.Actions {
 			detail := ""
 			combos, err := in.ArgCombos(a)

@@ -26,6 +26,7 @@ import (
 	"github.com/hunghg255/tla-go/internal/model"
 	"github.com/hunghg255/tla-go/internal/replay"
 	"github.com/hunghg255/tla-go/internal/tlagen"
+	"time"
 )
 
 // Options of a check. The zero value is the command line's defaults.
@@ -39,13 +40,21 @@ type Options struct {
 	CheckDeadlock bool     // fail on a state where no action changes anything
 	StrictPanics  bool     // fail on panics the model raises itself
 	Expect        []string // error variables a panic may carry without failing, with StrictPanics
+
+	// The logical clock of a model that reads it (time.Now, Sleep): each "time
+	// passes" step moves it ClockStep (default 1s), at most MaxClockSteps
+	// times in a behavior (0 means the default, 3; below 0, never).
+	ClockStep     time.Duration
+	MaxClockSteps int
+	FairClock     bool // time passing is weakly fair, for properties
 }
 
 func (o Options) check() check.Options {
 	return check.Options{
 		MaxStates: o.MaxStates, MaxTasks: o.MaxTasks, CheckDeadlock: o.CheckDeadlock,
-		StrictPanics: o.StrictPanics, Expect: o.Expect,
-		Interp: interp.Options{IntMin: o.IntMin, IntMax: o.IntMax, Strings: o.Strings, MaxLen: o.MaxLen},
+		StrictPanics: o.StrictPanics, Expect: o.Expect, FairClock: o.FairClock,
+		Interp: interp.Options{IntMin: o.IntMin, IntMax: o.IntMax, Strings: o.Strings, MaxLen: o.MaxLen,
+			ClockStep: o.ClockStep, MaxClockSteps: o.MaxClockSteps},
 	}
 }
 
@@ -76,6 +85,7 @@ type Step struct {
 	Label  string            // as printed: "Transfer(\"alice\", \"bob\", -3)", "Buy() resumes [task 1]"
 	State  map[string]string // each variable's value, formatted as the trace prints it
 	Tasks  []string          // the calls in flight ("Buy() [task 1] paused at line 11") and //tla:max_calls counts
+	Time   string            // the logical clock, as "start+2s"; "" if the model has none
 }
 
 // Result of a check.
@@ -169,11 +179,14 @@ func result(m *model.Model, c *check.Checker, res *check.Result) *Result {
 	}
 	for _, st := range res.Trace {
 		step := Step{Label: st.Label, State: map[string]string{}}
-		if st.Call != nil {
+		if st.Call != nil && !st.Call.Tick {
 			step.Action = m.Actions[st.Call.Action].Name
 		}
 		for i, v := range m.Vars {
 			step.State[v.Name] = interp.Format(st.State.Globals[i])
+		}
+		if m.TimeUse != nil {
+			step.Time = interp.FormatTime(c.Interp().Now(st.State))
 		}
 		for _, line := range strings.Split(check.FormatState(m, c.Interp(), st.State), "\n") {
 			line = strings.TrimSpace(line)

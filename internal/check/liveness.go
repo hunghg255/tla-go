@@ -30,7 +30,7 @@ func (c *Checker) predicate(decl *ast.FuncDecl, name string) predicate {
 		if v, ok := cache[i]; ok {
 			return v, nil
 		}
-		v, err := c.in.CallRule(decl, c.states[i].Globals, nil)
+		v, err := c.in.CallRule(decl, c.states[i], nil)
 		if res := c.ruleError(err, name, i, ""); res != nil {
 			return false, res
 		}
@@ -46,6 +46,9 @@ func (c *Checker) fairness() map[int32]model.Fairness {
 		if a.Fairness != model.Unfair {
 			out[int32(i)] = a.Fairness
 		}
+	}
+	if c.opts.FairClock {
+		out[-1] = model.WeakFair // the "time passes" steps
 	}
 	return out
 }

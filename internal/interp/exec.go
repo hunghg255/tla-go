@@ -49,6 +49,19 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					t.Line = in.m.Fset.Position(s.Pos()).Line
 					return statusYielded, nil
 				}
+				if in.isTimeSleep(call) {
+					until, pauses := in.sleepUntil(call, sc)
+					f.PC++
+					if !pauses {
+						continue
+					}
+					if sync {
+						in.unsupported(s, "time.Sleep can only be called by an action itself, not by a helper function or a rule")
+					}
+					t.Line = in.m.Fset.Position(s.Pos()).Line
+					t.Until = until
+					return statusYielded, nil
+				}
 				if _, isType := in.m.Info.Types[call.Fun]; !isType || !in.m.Info.Types[call.Fun].IsType() {
 					if fn := in.resolveIfMutex(call, sc); fn != nil && fn.kind == callMutexLock {
 						mu := fn.recv.(*MutexObj)

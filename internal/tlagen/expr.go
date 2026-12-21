@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"math"
 	"strings"
 
 	"github.com/hunghg255/tla-go/internal/model"
@@ -37,9 +38,11 @@ func (g *gen) constant(tv types.TypeAndValue, at ast.Node) string {
 		if b, ok := tv.Type.Underlying().(*types.Basic); ok && b.Info()&types.IsFloat != 0 {
 			g.fail(at, "floating-point numbers")
 		}
-		if i, ok := constant.Int64Val(v); ok {
+		if i, ok := constant.Int64Val(v); ok && i >= math.MinInt32 && i <= math.MaxInt32 {
 			return tlaInt(i)
 		}
+		g.fail(at, "the constant %s (TLC's integers are 32 bits)", v)
+		return ""
 	}
 	g.fail(at, "the constant %s", v)
 	return ""

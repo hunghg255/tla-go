@@ -85,6 +85,7 @@ Replayed on the compiled Go code: it reaches the same states.
 - [Go support](docs/go-support.md): what each engine runs
 - [CLI reference](docs/cli.md): every option, TLC options, exit codes
 - [Go API](docs/api.md): `tlago.Check`, `tlago.Run`, `tlago.TLA`
+- [Logical time](docs/time.md): `time.Now`, `time.Sleep` and deadlines on a clock the checker moves
 - [How it works](docs/how-it-works.md)
 - [Finding bugs](docs/finding-bugs.md): a method for scanning a codebase, alone or with agents
 - [Checking real code](docs/real-code.md): `path.Clean`, `x/mod/semver`, `sony/gobreaker`

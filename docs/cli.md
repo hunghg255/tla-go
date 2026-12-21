@@ -36,6 +36,9 @@ and exits with the first code that isn't 0.
 | `--int-range A..B` | Ints tried for int parameters and `//tla:any` variables (default -3..3) |
 | `--strings a,b,...` | Strings tried (default `""`, `a`, `b`) |
 | `--max-len N` | Longest slice, and most keys of a map, tried (default 2) |
+| `--clock-step D` | For a model that reads the clock (`time.Now`, `Since`, `Until`, `Sleep`): how far one "time passes" step moves the clock (a Go duration, default `1s`); see [Logical time](time.md) |
+| `--max-clock-steps N` | How often time may pass in one behavior (default 3; 0: time never passes) |
+| `--fair-clock` | Time passing is weakly fair: for properties, a behavior does not stop while time can still pass |
 | `--engine native\|tlc` | `native` (default) runs the Go model in tla-go's interpreter; `tlc` translates it to TLA+, checks it with TLC and cross-checks with `native` |
 | `--no-cross-check` | With `--engine tlc`, print TLC's output and verdict without running the native engine |
 | `--replay SCHEDULE` | Run one schedule (the `Replay it:` line of a violation) instead of the search; see [Concurrency](concurrency.md#run-one-schedule---replay) |

@@ -6,6 +6,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // State is one state of the model: its variables and the calls in flight.
@@ -13,6 +14,7 @@ type State struct {
 	Globals []Value
 	Tasks   []*Task
 	Calls   []int // per action, how many times it started; nil unless an action has //tla:max_calls
+	Clock   int   // how many times time has passed (models that use package time)
 }
 
 // Task is an action call paused at a tla.Yield or a mutex.
@@ -24,6 +26,7 @@ type Task struct {
 	Defers  []*Deferred
 	Waiting *MutexObj // the mutex this task is blocked on, if any
 	Line    int       // where it is paused, for the trace
+	Until   time.Time // in time.Sleep: it goes on once the clock reaches this
 
 	root  *Scope        // set when the function frame ends, to read named results
 	ftype *ast.FuncType // the type of the function the task runs
@@ -248,6 +251,10 @@ func (e *encoder) value(v Value) {
 		} else {
 			e.byte('0')
 		}
+	case TimeVal:
+		e.byte('z')
+		e.int(v.T.Unix())
+		e.int(int64(v.T.Nanosecond()))
 	case *FuncVal:
 		e.byte('c')
 		if v.Decl != nil {
@@ -333,6 +340,10 @@ func (e *encoder) task(t *Task) {
 	} else {
 		e.byte('-')
 	}
+	if !t.Until.IsZero() {
+		e.byte('u')
+		e.int(t.Until.UnixNano())
+	}
 }
 
 // Encode returns the canonical bytes of a state.
@@ -348,6 +359,7 @@ func (in *Interp) Encode(s *State) []byte {
 	for _, n := range s.Calls {
 		e.int(int64(n))
 	}
+	e.int(int64(s.Clock))
 	return e.buf
 }
 
@@ -500,7 +512,7 @@ func (c *cloner) values(vs []Value) []Value {
 }
 
 func (c *cloner) task(t *Task) *Task {
-	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line}
+	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line, Until: t.Until}
 	for _, f := range t.Frames {
 		nf := &Frame{Kind: f.Kind, Node: f.Node, PC: f.PC, Label: f.Label, Idx: f.Idx,
 			Switch: f.Switch, Clause: f.Clause, RangeX: c.value(f.RangeX), RangeKeys: c.values(f.RangeKeys)}
@@ -524,7 +536,7 @@ func (c *cloner) task(t *Task) *Task {
 // Clone deep-copies a state, keeping which names share an object.
 func Clone(s *State) *State {
 	c := &cloner{memo: map[any]any{}}
-	out := &State{Globals: c.values(s.Globals), Calls: append([]int(nil), s.Calls...)}
+	out := &State{Globals: c.values(s.Globals), Calls: append([]int(nil), s.Calls...), Clock: s.Clock}
 	for _, t := range s.Tasks {
 		out.Tasks = append(out.Tasks, c.task(t))
 	}

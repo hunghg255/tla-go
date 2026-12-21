@@ -156,7 +156,8 @@ init 0; Transfer("alice", "bob", -3); resume 1
 - `init K` picks the K-th initial state (left out when there is only one);
 - a call starts an action with those arguments (any Go constants, even
   outside the values the check tries);
-- `resume N` resumes `[task N]`.
+- `resume N` resumes `[task N]`;
+- `tick` lets time pass one clock step ([Logical time](time.md)).
 
 `tla-go model.go --replay '<schedule>'` runs just those steps, checks the
 rules after each, prints the trace, and replays it on the compiled code.
@@ -199,9 +200,10 @@ A panic matches when `errors.Is(value, ErrInsufficient)`, so
 
 - `go` statements, channels, `select`, `sync.WaitGroup`, `sync.Cond`: make
   each concurrent call an action and mark its pauses with `tla.Yield`.
-- Fault injection and logical time (tla-py's `tla.environment`,
-  `--max-faults`, `tla.clock`): model a failure as an action or as a
-  parameter that chooses the outcome.
+- Fault injection (tla-py's `tla.environment`, `--max-faults`): model a
+  failure as an action or as a parameter that chooses the outcome.
+- Timers and `context.WithTimeout`: they need channels. `time.Now` and
+  `time.Sleep` run on a logical clock ([Logical time](time.md)).
 - Checking code in other packages of your module: copy the function into
   the model, or write the model in the package itself.
 

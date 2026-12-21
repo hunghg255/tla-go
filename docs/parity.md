@@ -41,10 +41,16 @@ done; unticked ones are the roadmap, most valuable first in each section.
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.
       Natural in Go through interfaces.
-- [ ] **Logical time** (tla-py's `tla.clock`, `--max-clock-steps`,
-      deterministic `time.Now`, `rand`, `uuid`): `time.Now`, `time.After`,
-      `context.WithTimeout` on a clock tla-go moves. Checking gobreaker
-      ([real-code.md](real-code.md)) needed `time.Time` rewritten by hand.
+- [x] **Logical time** (tla-py's `tla.clock`, `--max-clock-steps`):
+      `time.Now`, `Since`, `Until`, `Sleep` and the methods of `Time` and
+      `Duration` on a clock in the state, moved by "time passes" steps
+      (`--clock-step`, `--max-clock-steps`, `--fair-clock`); `tick` in
+      schedules; the replay runs the compiled code on the same clock.
+      gobreaker is now checked verbatim. Native engine only. See
+      [time.md](time.md).
+- [ ] Timers (`time.After`, `time.NewTimer`, `context.WithTimeout`): they
+      need channels and `select`. Deterministic `rand` and `uuid` (tla-py)
+      are not there either.
 - [x] Function values and closures (variables captured by reference,
       per-iteration loop variables), with `slices.SortFunc`, `sort.Slice`
       and their stable forms running Go's own sort. Native engine only.

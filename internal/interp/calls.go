@@ -97,6 +97,11 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 			}
 		}
 		decl := in.m.Funcs[method]
+		if decl == nil && method.Pkg() != nil && method.Pkg().Path() == "time" {
+			if named, ok := recvType.(*types.Named); ok {
+				return &callable{kind: callLib, name: "time." + named.Obj().Name() + "." + method.Name(), recv: in.receiver(call, f, sel, sc)}
+			}
+		}
 		if decl == nil {
 			if method.Name() == "Error" {
 				return &callable{kind: callErrorMethod, recv: in.eval(f.X, sc)}
@@ -248,10 +253,10 @@ func (in *Interp) call(call *ast.CallExpr, sc *Scope) Value {
 			if in.old == nil {
 				in.unsupported(call, "tla.Old outside a //tla:always rule")
 			}
-			cur := in.globals
-			in.globals = in.old
+			cur, clock := in.globals, in.clock
+			in.globals, in.clock = in.old, in.oldClock
 			v := in.eval(call.Args[0], sc)
-			in.globals = cur
+			in.globals, in.clock = cur, clock
 			return v
 		}
 	case callMutexLock:
@@ -295,6 +300,9 @@ func (in *Interp) invoke(call *ast.CallExpr, fn *callable, args []Value) Value {
 		}
 		return e.Msg
 	case callLib:
+		if fn.recv != nil {
+			args = append([]Value{fn.recv}, args...)
+		}
 		return in.library(call, fn.name, args)
 	case callLit:
 		return in.callFunc(call, fn.lit, nil, args, fn.env)
@@ -373,11 +381,16 @@ func (in *Interp) callFunc(call ast.Node, fn ast.Node, recv Value, args []Value,
 	return results
 }
 
-// CallRule evaluates a rule function (no parameters) in the given globals.
-func (in *Interp) CallRule(decl *ast.FuncDecl, globals, old []Value) (v Value, err error) {
+// CallRule evaluates a rule function (no parameters) in state s; old, if
+// not nil, is the state before the step, for tla.Old.
+func (in *Interp) CallRule(decl *ast.FuncDecl, s, old *State) (v Value, err error) {
 	defer catch(&err)
-	in.globals = globals
-	in.old = old
+	in.globals = s.Globals
+	in.clock = s.Clock
+	in.old, in.oldClock = nil, 0
+	if old != nil {
+		in.old, in.oldClock = old.Globals, old.Clock
+	}
 	defer func() { in.old = nil }()
 	in.steps = 0
 	return in.callUser(decl, decl, nil, nil), nil
@@ -654,6 +667,9 @@ func sliceOfStrings(ss []string) SliceVal {
 }
 
 func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
+	if v, ok := in.timeLibrary(call, name, a); ok {
+		return v
+	}
 	s := func(i int) string { return strArg(a[i]) }
 	switch name {
 	case "tla.Assume":

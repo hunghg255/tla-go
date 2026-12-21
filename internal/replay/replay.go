@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/format"
+	"go/token"
 	"go/types"
 	"os"
 	"os/exec"
@@ -82,10 +83,11 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 
 func writeModule(dir string, m *model.Model, main string) error {
 	files := map[string]string{
-		"go.mod":            "module tlagoreplay\n\ngo 1.22\n\nrequire github.com/hunghg255/tla-go v0.0.0\n\nreplace github.com/hunghg255/tla-go => ./tlamod\n",
-		"tlamod/go.mod":     "module github.com/hunghg255/tla-go\n\ngo 1.22\n",
-		"tlamod/tla/tla.go": tla.Source,
-		"zz_tla_replay.go":  main,
+		"go.mod":                      "module tlagoreplay\n\ngo 1.22\n\nrequire github.com/hunghg255/tla-go v0.0.0\n\nreplace github.com/hunghg255/tla-go => ./tlamod\n",
+		"tlamod/go.mod":               "module github.com/hunghg255/tla-go\n\ngo 1.22\n",
+		"tlamod/tla/tla.go":           tla.Source,
+		"tlamod/tlaclock/tlaclock.go": clockSource,
+		"zz_tla_replay.go":            main,
 	}
 	for i, f := range m.Files {
 		f.Name.Name = "main"
@@ -94,9 +96,11 @@ func writeModule(dir string, m *model.Model, main string) error {
 				fd.Name.Name = "tlaGoOriginalMain"
 			}
 		}
+		undo := useClock(m, f)
 		var buf bytes.Buffer
 		err := format.Node(&buf, m.Fset, f)
 		// put the names back: the model is still used afterwards
+		undo()
 		f.Name.Name = m.Pkg.Name()
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "tlaGoOriginalMain" {
@@ -120,13 +124,88 @@ func writeModule(dir string, m *model.Model, main string) error {
 	return nil
 }
 
+// useClock points the file's calls of time.Now, Since, Until and Sleep at
+// the replay's clock, which moves only where the trace lets time pass. It
+// returns how to undo that: the model is still used afterwards.
+func useClock(m *model.Model, f *ast.File) func() {
+	var renamed []*ast.Ident
+	timeName := ""
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		pkg, ok := m.Info.Uses[id].(*types.PkgName)
+		if !ok || pkg.Imported().Path() != "time" {
+			return true
+		}
+		switch sel.Sel.Name {
+		case "Now", "Since", "Until", "Sleep":
+			timeName = id.Name
+			renamed = append(renamed, id)
+		}
+		return true
+	})
+	if len(renamed) == 0 {
+		return func() {}
+	}
+	for _, id := range renamed {
+		id.Name = "tlaclock"
+	}
+	decls := f.Decls
+	imp := &ast.GenDecl{Tok: token.IMPORT, Specs: []ast.Spec{&ast.ImportSpec{
+		Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote("github.com/hunghg255/tla-go/tlaclock")}}}}
+	// keep package time used, whatever else the file does with it
+	keep := &ast.GenDecl{Tok: token.VAR, Specs: []ast.Spec{&ast.ValueSpec{
+		Names: []*ast.Ident{ast.NewIdent("_")},
+		Type:  &ast.SelectorExpr{X: ast.NewIdent(timeName), Sel: ast.NewIdent("Duration")}}}}
+	f.Decls = append(append([]ast.Decl{imp}, decls...), keep)
+	return func() {
+		for _, id := range renamed {
+			id.Name = timeName
+		}
+		f.Decls = decls
+	}
+}
+
+// clockSource is the replay's clock: the checker's, moved by the trace.
+const clockSource = `// Package tlaclock is tla-go's logical clock for a replay.
+package tlaclock
+
+import "time"
+
+var (
+	now   = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	sleep func()
+)
+
+func Now() time.Time                  { return now }
+func Since(t time.Time) time.Duration { return now.Sub(t) }
+func Until(t time.Time) time.Duration { return t.Sub(now) }
+
+// Sleep pauses the call, as tla.Yield does; the trace resumes it once its
+// time has come.
+func Sleep(d time.Duration) {
+	if d > 0 && sleep != nil {
+		sleep()
+	}
+}
+
+func Advance(d time.Duration) { now = now.Add(d) }
+func SetSleep(f func())        { sleep = f }
+`
+
 // ---- the generated main ----
 
 func harness(m *model.Model, in *interp.Interp, res *check.Result) (string, error) {
 	qual := types.RelativeTo(m.Pkg)
 	var b strings.Builder
 	b.WriteString(header)
-	b.WriteString("func tlaReplay() {\n\ttlaruntime.SetScheduler(tlaYield)\n")
+	b.WriteString("func tlaReplay() {\n\ttlaruntime.SetScheduler(tlaYield)\n\ttlaclock.SetSleep(tlaYield)\n")
 	// //tla:any variables start from the trace's first state.
 	for _, v := range m.Vars {
 		if v.IsAny {
@@ -139,6 +218,9 @@ func harness(m *model.Model, in *interp.Interp, res *check.Result) (string, erro
 	}
 	b.WriteString("\ttlaDump()\n")
 	call := func(c *interp.Call) (string, error) {
+		if c.Tick {
+			return fmt.Sprintf("\ttlaclock.Advance(%d)\n\ttlaEmit(\"E tick\")\n", int64(in.ClockStep())), nil
+		}
 		a := m.Actions[c.Action]
 		var args []string
 		for i, p := range a.Params {
@@ -310,6 +392,9 @@ func compare(m *model.Model, res *check.Result, out, stderr string) Outcome {
 			continue
 		}
 		want := "done"
+		if st.Call.Tick {
+			want = "tick"
+		}
 		if c := st.Call; c.TaskID != 0 {
 			for _, t := range st.State.Tasks {
 				if t.ID == c.TaskID {
@@ -377,8 +462,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	tlaruntime "github.com/hunghg255/tla-go/tla"
+	"github.com/hunghg255/tla-go/tlaclock"
 )
 
 func main() { tlaReplay() }
@@ -453,7 +540,21 @@ func tlaFormat(p any) string {
 	return b.String()
 }
 
+var tlaEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func tlaFmt(b *strings.Builder, v reflect.Value) {
+	if v.Type() == reflect.TypeOf(time.Time{}) {
+		t := v.Interface().(time.Time)
+		switch d := t.Sub(tlaEpoch); {
+		case t.IsZero():
+			b.WriteString("time.Time{}")
+		case d < 0:
+			b.WriteString("start" + d.String())
+		default:
+			b.WriteString("start+" + d.String())
+		}
+		return
+	}
 	if v.Type() == tlaMutexType {
 		m := v.Addr().Interface().(*sync.Mutex)
 		if m.TryLock() {

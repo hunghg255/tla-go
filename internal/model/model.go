@@ -102,6 +102,7 @@ type Model struct {
 	Skipped     []Skipped
 	Inits       []*ast.FuncDecl // func init(), run after the variables' initializers
 	NodeIDs     map[ast.Node]int
+	TimeUse     ast.Node // the first use of time.Now, Since, Until or Sleep; the model then has a clock
 	Nodes       []ast.Node
 	Consts      map[*types.Named][]*types.Const
 }
@@ -223,6 +224,7 @@ func (m *Model) typeCheck() error {
 	}
 	m.Pkg = pkg
 	m.numberNodes()
+	m.findTimeUse()
 	return m.classify()
 }
 
@@ -541,6 +543,43 @@ func (m *Model) IsTlaCall(call *ast.CallExpr, name string) bool {
 	}
 	pkg, ok := m.Info.Uses[id].(*types.PkgName)
 	return ok && pkg.Imported().Path() == TlaPath
+}
+
+// readsClock are the functions of package time that read or wait on the
+// clock. A model that uses only durations or zero times has no clock: time
+// passing would change nothing it can see.
+var readsClock = map[string]bool{"Now": true, "Since": true, "Until": true, "Sleep": true}
+
+// findTimeUse finds the first call that reads the clock.
+func (m *Model) findTimeUse() {
+	for _, f := range m.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if m.TimeUse != nil {
+				return false
+			}
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if id, ok := sel.X.(*ast.Ident); ok {
+				pkg, ok := m.Info.Uses[id].(*types.PkgName)
+				if ok && pkg.Imported().Path() == "time" && readsClock[sel.Sel.Name] {
+					m.TimeUse = sel
+				}
+			}
+			return true
+		})
+	}
+}
+
+// IsTime reports whether t is time.Time.
+func IsTime(t types.Type) bool {
+	named, ok := t.(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	return obj.Pkg() != nil && obj.Pkg().Path() == "time" && obj.Name() == "Time"
 }
 
 // IsMutex reports whether t is sync.Mutex.

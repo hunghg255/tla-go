@@ -1,31 +1,32 @@
 // want: invariant CountsAddUp
-// tlc: skip (errors are not translated to TLA+)
+// tlc: skip (package time is not translated to TLA+)
 
 // Copyright 2015 Sony Corporation. MIT license.
 //
-// github.com/sony/gobreaker v1.0.0, CircuitBreaker's state machine, with one
-// mutation: afterRequest no longer drops a result from an older generation,
-// so a slow request's failure lands in the counts of a newer one.
+// github.com/sony/gobreaker v1.0.0, copied verbatim (only the package
+// clause and the tla import are added) but for one mutation: afterRequest
+// no longer drops a result from an older generation, so a slow request's
+// failure lands in the counts of a newer one. time.Now runs on tla-go's clock,
+// which starts at 2026-01-01 and moves 1s at a time, at most 3 times.
 //
-// The methods below are the library's, with one mechanical change, because
-// tla-go does not run time.Time yet: time.Time is an int64 tick of a
-// logical clock (0 is the zero time), so t.IsZero() is t == 0, t.Before(u)
-// is t < u and t.Add(d) is t + d. The settings' functions are kept: the
-// harness gives ReadyToTrip and OnStateChange, as a user would.
-//
-// Each Request is one call of Execute: beforeRequest, the request itself
-// (a pause: other requests and the clock may run), then afterRequest.
+// Each Request is one call of Execute, written out (tla.Yield may only be
+// in an action's own body): beforeRequest, the request itself (a pause:
+// other requests and the clock may run), then afterRequest.
 package gobreaker
 
 import (
-	"errors"
-	"sync"
-
 	"github.com/hunghg255/tla-go/tla"
+
+	"errors"
+	"fmt"
+	"sync"
+	"time"
 )
 
+// State is a type that represents a state of CircuitBreaker.
 type State int
 
+// These constants are states of CircuitBreaker.
 const (
 	StateClosed State = iota
 	StateHalfOpen
@@ -33,10 +34,30 @@ const (
 )
 
 var (
+	// ErrTooManyRequests is returned when the CB state is half open and the requests count is over the cb maxRequests
 	ErrTooManyRequests = errors.New("too many requests")
-	ErrOpenState       = errors.New("circuit breaker is open")
+	// ErrOpenState is returned when the CB state is open
+	ErrOpenState = errors.New("circuit breaker is open")
 )
 
+// String implements stringer interface.
+func (s State) String() string {
+	switch s {
+	case StateClosed:
+		return "closed"
+	case StateHalfOpen:
+		return "half-open"
+	case StateOpen:
+		return "open"
+	default:
+		return fmt.Sprintf("unknown state: %d", s)
+	}
+}
+
+// Counts holds the numbers of requests and their successes/failures.
+// CircuitBreaker clears the internal Counts either
+// on the change of the state or at the closed-state intervals.
+// Counts ignores the results of the requests sent before clearing.
 type Counts struct {
 	Requests             uint32
 	TotalSuccesses       uint32
@@ -69,11 +90,49 @@ func (c *Counts) clear() {
 	c.ConsecutiveFailures = 0
 }
 
+// Settings configures CircuitBreaker:
+//
+// Name is the name of the CircuitBreaker.
+//
+// MaxRequests is the maximum number of requests allowed to pass through
+// when the CircuitBreaker is half-open.
+// If MaxRequests is 0, the CircuitBreaker allows only 1 request.
+//
+// Interval is the cyclic period of the closed state
+// for the CircuitBreaker to clear the internal Counts.
+// If Interval is less than or equal to 0, the CircuitBreaker doesn't clear internal Counts during the closed state.
+//
+// Timeout is the period of the open state,
+// after which the state of the CircuitBreaker becomes half-open.
+// If Timeout is less than or equal to 0, the timeout value of the CircuitBreaker is set to 60 seconds.
+//
+// ReadyToTrip is called with a copy of Counts whenever a request fails in the closed state.
+// If ReadyToTrip returns true, the CircuitBreaker will be placed into the open state.
+// If ReadyToTrip is nil, default ReadyToTrip is used.
+// Default ReadyToTrip returns true when the number of consecutive failures is more than 5.
+//
+// OnStateChange is called whenever the state of the CircuitBreaker changes.
+//
+// IsSuccessful is called with the error returned from a request.
+// If IsSuccessful returns true, the error is counted as a success.
+// Otherwise the error is counted as a failure.
+// If IsSuccessful is nil, default IsSuccessful is used, which returns false for all non-nil errors.
+type Settings struct {
+	Name          string
+	MaxRequests   uint32
+	Interval      time.Duration
+	Timeout       time.Duration
+	ReadyToTrip   func(counts Counts) bool
+	OnStateChange func(name string, from State, to State)
+	IsSuccessful  func(err error) bool
+}
+
+// CircuitBreaker is a state machine to prevent sending requests that are likely to fail.
 type CircuitBreaker struct {
 	name          string
 	maxRequests   uint32
-	interval      int64
-	timeout       int64
+	interval      time.Duration
+	timeout       time.Duration
 	readyToTrip   func(counts Counts) bool
 	isSuccessful  func(err error) bool
 	onStateChange func(name string, from State, to State)
@@ -82,18 +141,157 @@ type CircuitBreaker struct {
 	state      State
 	generation uint64
 	counts     Counts
-	expiry     int64
+	expiry     time.Time
+}
+
+// TwoStepCircuitBreaker is like CircuitBreaker but instead of surrounding a function
+// with the breaker functionality, it only checks whether a request can proceed and
+// expects the caller to report the outcome in a separate step using a callback.
+type TwoStepCircuitBreaker struct {
+	cb *CircuitBreaker
+}
+
+// NewCircuitBreaker returns a new CircuitBreaker configured with the given Settings.
+func NewCircuitBreaker(st Settings) *CircuitBreaker {
+	cb := new(CircuitBreaker)
+
+	cb.name = st.Name
+	cb.onStateChange = st.OnStateChange
+
+	if st.MaxRequests == 0 {
+		cb.maxRequests = 1
+	} else {
+		cb.maxRequests = st.MaxRequests
+	}
+
+	if st.Interval <= 0 {
+		cb.interval = defaultInterval
+	} else {
+		cb.interval = st.Interval
+	}
+
+	if st.Timeout <= 0 {
+		cb.timeout = defaultTimeout
+	} else {
+		cb.timeout = st.Timeout
+	}
+
+	if st.ReadyToTrip == nil {
+		cb.readyToTrip = defaultReadyToTrip
+	} else {
+		cb.readyToTrip = st.ReadyToTrip
+	}
+
+	if st.IsSuccessful == nil {
+		cb.isSuccessful = defaultIsSuccessful
+	} else {
+		cb.isSuccessful = st.IsSuccessful
+	}
+
+	cb.toNewGeneration(time.Now())
+
+	return cb
+}
+
+// NewTwoStepCircuitBreaker returns a new TwoStepCircuitBreaker configured with the given Settings.
+func NewTwoStepCircuitBreaker(st Settings) *TwoStepCircuitBreaker {
+	return &TwoStepCircuitBreaker{
+		cb: NewCircuitBreaker(st),
+	}
+}
+
+const defaultInterval = time.Duration(0) * time.Second
+const defaultTimeout = time.Duration(60) * time.Second
+
+func defaultReadyToTrip(counts Counts) bool {
+	return counts.ConsecutiveFailures > 5
 }
 
 func defaultIsSuccessful(err error) bool {
 	return err == nil
 }
 
+// Name returns the name of the CircuitBreaker.
+func (cb *CircuitBreaker) Name() string {
+	return cb.name
+}
+
+// State returns the current state of the CircuitBreaker.
+func (cb *CircuitBreaker) State() State {
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+
+	now := time.Now()
+	state, _ := cb.currentState(now)
+	return state
+}
+
+// Counts returns internal counters
+func (cb *CircuitBreaker) Counts() Counts {
+	cb.mutex.Lock()
+	defer cb.mutex.Unlock()
+
+	return cb.counts
+}
+
+// Execute runs the given request if the CircuitBreaker accepts it.
+// Execute returns an error instantly if the CircuitBreaker rejects the request.
+// Otherwise, Execute returns the result of the request.
+// If a panic occurs in the request, the CircuitBreaker handles it as an error
+// and causes the same panic again.
+func (cb *CircuitBreaker) Execute(req func() (interface{}, error)) (interface{}, error) {
+	generation, err := cb.beforeRequest()
+	if err != nil {
+		return nil, err
+	}
+
+	defer func() {
+		e := recover()
+		if e != nil {
+			cb.afterRequest(generation, false)
+			panic(e)
+		}
+	}()
+
+	result, err := req()
+	cb.afterRequest(generation, cb.isSuccessful(err))
+	return result, err
+}
+
+// Name returns the name of the TwoStepCircuitBreaker.
+func (tscb *TwoStepCircuitBreaker) Name() string {
+	return tscb.cb.Name()
+}
+
+// State returns the current state of the TwoStepCircuitBreaker.
+func (tscb *TwoStepCircuitBreaker) State() State {
+	return tscb.cb.State()
+}
+
+// Counts returns internal counters
+func (tscb *TwoStepCircuitBreaker) Counts() Counts {
+	return tscb.cb.Counts()
+}
+
+// Allow checks if a new request can proceed. It returns a callback that should be used to
+// register the success or failure in a separate step. If the circuit breaker doesn't allow
+// requests, it returns an error.
+func (tscb *TwoStepCircuitBreaker) Allow() (done func(success bool), err error) {
+	generation, err := tscb.cb.beforeRequest()
+	if err != nil {
+		return nil, err
+	}
+
+	return func(success bool) {
+		tscb.cb.afterRequest(generation, success)
+	}, nil
+}
+
 func (cb *CircuitBreaker) beforeRequest() (uint64, error) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
-	now := clock
+	now := time.Now()
 	state, generation := cb.currentState(now)
 
 	if state == StateOpen {
@@ -110,7 +308,7 @@ func (cb *CircuitBreaker) afterRequest(before uint64, success bool) {
 	cb.mutex.Lock()
 	defer cb.mutex.Unlock()
 
-	now := clock
+	now := time.Now()
 	state, _ := cb.currentState(now) // mutant: the generation check is gone
 	_ = before
 
@@ -121,7 +319,7 @@ func (cb *CircuitBreaker) afterRequest(before uint64, success bool) {
 	}
 }
 
-func (cb *CircuitBreaker) onSuccess(state State, now int64) {
+func (cb *CircuitBreaker) onSuccess(state State, now time.Time) {
 	switch state {
 	case StateClosed:
 		cb.counts.onSuccess()
@@ -133,7 +331,7 @@ func (cb *CircuitBreaker) onSuccess(state State, now int64) {
 	}
 }
 
-func (cb *CircuitBreaker) onFailure(state State, now int64) {
+func (cb *CircuitBreaker) onFailure(state State, now time.Time) {
 	switch state {
 	case StateClosed:
 		cb.counts.onFailure()
@@ -145,21 +343,21 @@ func (cb *CircuitBreaker) onFailure(state State, now int64) {
 	}
 }
 
-func (cb *CircuitBreaker) currentState(now int64) (State, uint64) {
+func (cb *CircuitBreaker) currentState(now time.Time) (State, uint64) {
 	switch cb.state {
 	case StateClosed:
-		if !(cb.expiry == 0) && cb.expiry < now {
+		if !cb.expiry.IsZero() && cb.expiry.Before(now) {
 			cb.toNewGeneration(now)
 		}
 	case StateOpen:
-		if cb.expiry < now {
+		if cb.expiry.Before(now) {
 			cb.setState(StateHalfOpen, now)
 		}
 	}
 	return cb.state, cb.generation
 }
 
-func (cb *CircuitBreaker) setState(state State, now int64) {
+func (cb *CircuitBreaker) setState(state State, now time.Time) {
 	if cb.state == state {
 		return
 	}
@@ -174,20 +372,20 @@ func (cb *CircuitBreaker) setState(state State, now int64) {
 	}
 }
 
-func (cb *CircuitBreaker) toNewGeneration(now int64) {
+func (cb *CircuitBreaker) toNewGeneration(now time.Time) {
 	cb.generation++
 	cb.counts.clear()
 
-	var zero int64
+	var zero time.Time
 	switch cb.state {
 	case StateClosed:
 		if cb.interval == 0 {
 			cb.expiry = zero
 		} else {
-			cb.expiry = now + cb.interval
+			cb.expiry = now.Add(cb.interval)
 		}
 	case StateOpen:
-		cb.expiry = now + cb.timeout
+		cb.expiry = now.Add(cb.timeout)
 	default: // StateHalfOpen
 		cb.expiry = zero
 	}
@@ -195,32 +393,24 @@ func (cb *CircuitBreaker) toNewGeneration(now int64) {
 
 // ---- the harness ----
 
-// MaxRequests 2, Interval 2, Timeout 1; the clock starts at 1 so that
-// expiry 0 means "no expiry", as the zero time.Time does.
-var cb = CircuitBreaker{
-	name:         "cb",
-	maxRequests:  2,
-	interval:     2,
-	timeout:      1,
-	readyToTrip:  func(counts Counts) bool { return counts.ConsecutiveFailures > 1 },
-	isSuccessful: defaultIsSuccessful,
-	onStateChange: func(name string, from State, to State) {
+var cb = NewCircuitBreaker(Settings{
+	Name:        "cb",
+	MaxRequests: 2,
+	Interval:    2 * time.Second,
+	Timeout:     time.Second,
+	ReadyToTrip: func(counts Counts) bool { return counts.ConsecutiveFailures > 1 },
+	OnStateChange: func(name string, from State, to State) {
 		lastFrom, lastTo = from, to
 	},
-	generation: 1,
-	expiry:     3,
-}
+})
 
 // The last change OnStateChange was told of.
 var lastFrom, lastTo State
 
+// Requests let through while the breaker was open.
+var admittedOpen int
+
 var errFailed = errors.New("the request failed")
-
-var clock int64 = 1
-
-// The requests let through in the current generation while half-open,
-// and those let through while the breaker was open.
-var admittedHalfOpen, admittedOpen int
 
 //tla:max_calls 4
 func Request(success bool) {
@@ -229,31 +419,15 @@ func Request(success bool) {
 	if err != nil {
 		return
 	}
-	if cb.state == StateHalfOpen {
-		admittedHalfOpen++
-	}
 	if stateBefore == StateOpen && cb.state == StateOpen {
 		admittedOpen++
 	}
 	tla.Yield() // the request runs
-	if cb.generation == generation && cb.state == StateHalfOpen {
-		admittedHalfOpen--
-	}
 	var reqErr error
 	if !success {
 		reqErr = errFailed
 	}
 	cb.afterRequest(generation, cb.isSuccessful(reqErr))
-	if cb.state != StateHalfOpen {
-		admittedHalfOpen = 0
-	}
-}
-
-// Time passes.
-func Tick() {
-	if clock < 4 {
-		clock++
-	}
 }
 
 // "the CircuitBreaker allows a limited number of requests to pass through"
@@ -278,7 +452,7 @@ func CountsAddUp() bool {
 
 // An open breaker always has an expiry; a half-open one never does.
 func ExpiryMatchesState() bool {
-	return (cb.state != StateOpen || cb.expiry != 0) && (cb.state != StateHalfOpen || cb.expiry == 0)
+	return (cb.state != StateOpen || !cb.expiry.IsZero()) && (cb.state != StateHalfOpen || cb.expiry.IsZero())
 }
 
 // The mutex is never held between calls.

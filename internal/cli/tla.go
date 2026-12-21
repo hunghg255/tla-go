@@ -75,7 +75,7 @@ func checkWithTLA(o *options, m *model.Model, stdout, stderr io.Writer) int {
 
 	c := check.New(m, o.check)
 	res := c.Run()
-	header(stdout, m, res)
+	header(stdout, m, c.Interp(), res)
 	if res.Kind == check.MaxStates || res.Kind == check.Unsupported {
 		check.Print(stdout, m, c.Interp(), res)
 		return res.Kind.ExitCode()
