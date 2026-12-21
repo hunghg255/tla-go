@@ -207,6 +207,9 @@ func (in *Interp) InitStates() (out []*State, err error) {
 			}
 			s.Globals[idx] = copyValue(in.eval(init.Rhs, nil))
 		}
+		for _, decl := range in.m.Inits {
+			in.callUser(decl, decl, nil, nil)
+		}
 		out = append(out, s)
 	}
 	return out, nil

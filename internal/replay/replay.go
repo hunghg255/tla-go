@@ -19,10 +19,10 @@ import (
 	"strings"
 	"time"
 
-	tlago "github.com/hunghg255/tla-go"
 	"github.com/hunghg255/tla-go/internal/check"
 	"github.com/hunghg255/tla-go/internal/interp"
 	"github.com/hunghg255/tla-go/internal/model"
+	"github.com/hunghg255/tla-go/tla"
 )
 
 // Outcome of a replay.
@@ -84,7 +84,7 @@ func writeModule(dir string, m *model.Model, main string) error {
 	files := map[string]string{
 		"go.mod":            "module tlagoreplay\n\ngo 1.22\n\nrequire github.com/hunghg255/tla-go v0.0.0\n\nreplace github.com/hunghg255/tla-go => ./tlamod\n",
 		"tlamod/go.mod":     "module github.com/hunghg255/tla-go\n\ngo 1.22\n",
-		"tlamod/tla/tla.go": tlago.TlaSource,
+		"tlamod/tla/tla.go": tla.Source,
 		"zz_tla_replay.go":  main,
 	}
 	for i, f := range m.Files {

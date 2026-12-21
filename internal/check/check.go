@@ -295,6 +295,7 @@ func (c *Checker) run() *Result {
 		if !isNew {
 			continue
 		}
+		c.initCount = len(c.states)
 		if res := c.checkRules(i); res != nil {
 			return res
 		}

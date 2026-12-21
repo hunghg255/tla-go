@@ -107,6 +107,9 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 		opts.MaxTasks = 2
 	}
 	g := &gen{m: m, in: in, opts: opts, helpers: map[*ast.FuncDecl]*helper{}, mutexes: map[int]bool{}}
+	if len(m.Inits) > 0 {
+		g.fail(m.Inits[0], "func init (give the variables their first values with initializers)")
+	}
 	for i, v := range m.Vars {
 		g.globals = append(g.globals, tlaName(v.Name))
 		if model.IsMutex(v.Obj.Type()) {

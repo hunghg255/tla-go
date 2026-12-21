@@ -100,6 +100,7 @@ type Model struct {
 	Constraints []*Rule
 	Properties  []*Property
 	Skipped     []Skipped
+	Inits       []*ast.FuncDecl // func init(), run after the variables' initializers
 	NodeIDs     map[ast.Node]int
 	Nodes       []ast.Node
 	Consts      map[*types.Named][]*types.Const
@@ -271,6 +272,10 @@ func (m *Model) classify() error {
 		for _, d := range f.Decls {
 			switch d := d.(type) {
 			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name == "init" {
+					m.Inits = append(m.Inits, d)
+					continue
+				}
 				if obj, ok := m.Info.Defs[d.Name].(*types.Func); ok {
 					m.Funcs[obj] = d
 				}
