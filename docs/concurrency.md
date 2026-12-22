@@ -198,7 +198,7 @@ A panic matches when `errors.Is(value, ErrInsufficient)`, so
 
 ## Not supported yet
 
-- `sync.WaitGroup`, `sync.Cond`, `sync.RWMutex`: use channels
+- `sync.Cond`, `sync.RWMutex`: use channels or a `sync.WaitGroup`
   ([Channels and goroutines](channels.md)), or make each concurrent call
   an action and mark its pauses with `tla.Yield`.
 - Fault injection (tla-py's `tla.environment`, `--max-faults`): model a

@@ -309,6 +309,8 @@ func (in *Interp) start(s *State, action int, args []Value) (step *Step, err err
 	t.Action = action
 	t.Args = args
 	t.Fair = a.Fairness
+	in.running = t
+	defer func() { in.running = nil }()
 	label := in.CallLabel(action, args)
 	st, _ := in.run(t, false)
 	if a.MaxCalls > 0 && (st != statusDone || !bytes.Equal(in.Encode(next), in.Encode(s))) {
@@ -355,7 +357,12 @@ func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 	label := in.ResumeLabel(t)
 	key := strings.TrimSuffix(label, " [task "+strconv.Itoa(t.ID)+"]")
 	t.Fresh = false
+	in.running = t
+	defer func() { in.running = nil }()
 	st, _ := in.run(t, false)
+	if st == statusDone && t.WG != nil {
+		in.addWaitGroup(t.GoAt, t.WG, -1) // wg.Go: Done when the function returns
+	}
 	if st == statusDone {
 		for k, x := range next.Tasks {
 			if x == t {

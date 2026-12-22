@@ -92,6 +92,13 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					t.Line = in.m.Fset.Position(s.Pos()).Line
 					return statusYielded, nil
 				}
+				if wg := in.waitCall(call, sc); wg != nil {
+					if in.waitStmt(t, s, wg, sync) {
+						return statusBlocked, nil
+					}
+					f.PC++
+					continue
+				}
 				if in.isTimeSleep(call) {
 					until, pauses := in.sleepUntil(call, sc)
 					f.PC++
@@ -180,7 +187,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			t.Defers = append(t.Defers, &Deferred{Call: s.Call, Fn: fn, Args: in.args(s.Call, sc)})
 			f.PC++
 		case *ast.GoStmt:
-			in.spawn(s, sc, t)
+			in.spawn(s, sc)
 			f.PC++
 		case *ast.TypeSwitchStmt:
 			in.unsupported(s, "type switches")

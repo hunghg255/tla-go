@@ -35,6 +35,8 @@ type Task struct {
 	Fresh bool           // a goroutine that has not run yet
 	Name  string         // a goroutine's call, as in go worker(1)
 	Fair  model.Fairness // the fairness of its steps: its action's, or its goroutine's
+	WG    *WaitGroupObj  // wg.Go(f): the wait group it calls Done on when it returns
+	GoAt  ast.Node       // the go statement or wg.Go call that started it
 
 	root  *Scope        // set when the function frame ends, to read named results
 	ftype *ast.FuncType // the type of the function the task runs
@@ -276,8 +278,26 @@ func (e *encoder) value(v Value) {
 		}
 		e.str(v.Msg)
 		e.value(v.Wrap)
+	case *WaitGroupObj:
+		e.byte('g')
+		if v == nil {
+			e.byte('0')
+			return
+		}
+		if e.seen(v) {
+			return
+		}
+		e.int(int64(v.Count))
+		e.int(int64(len(v.Waiters)))
+		for _, id := range v.Waiters {
+			e.int(int64(id))
+		}
 	case *MutexObj:
 		e.byte('x')
+		if v == nil {
+			e.byte('0')
+			return
+		}
 		if e.seen(v) {
 			return
 		}
@@ -425,6 +445,8 @@ func (e *encoder) task(t *Task) {
 		e.byte('g')
 		e.str(t.Name)
 		e.bool(t.Fresh)
+		e.value(t.WG)
+		e.int(int64(e.nodes[t.GoAt]))
 	}
 	e.int(int64(t.Fair))
 }
@@ -535,7 +557,20 @@ func (c *cloner) value(v Value) Value {
 		c.memo[v] = out
 		out.Wrap = c.value(v.Wrap)
 		return out
+	case *WaitGroupObj:
+		if v == nil {
+			return v
+		}
+		if done, ok := c.memo[v]; ok {
+			return done.(*WaitGroupObj)
+		}
+		out := &WaitGroupObj{Count: v.Count, Waiters: append([]int(nil), v.Waiters...)}
+		c.memo[v] = out
+		return out
 	case *MutexObj:
+		if v == nil {
+			return v
+		}
 		if done, ok := c.memo[v]; ok {
 			return done.(*MutexObj)
 		}
@@ -614,7 +649,10 @@ func (c *cloner) values(vs []Value) []Value {
 
 func (c *cloner) task(t *Task) *Task {
 	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line, Until: t.Until,
-		Go: t.Go, Fresh: t.Fresh, Name: t.Name, Fair: t.Fair}
+		Go: t.Go, Fresh: t.Fresh, Name: t.Name, Fair: t.Fair, GoAt: t.GoAt}
+	if t.WG != nil {
+		out.WG = c.value(t.WG).(*WaitGroupObj)
+	}
 	if op := t.Op; op != nil {
 		nop := &ChanOp{Node: op.Node, Chosen: op.Chosen, Val: c.value(op.Val), OK: op.OK, Closed: op.Closed}
 		for _, cc := range op.Cases {

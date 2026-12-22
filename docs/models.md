@@ -174,8 +174,8 @@ bools, strings, structs, arrays, slices, maps, pointers to structs,
 methods, control flow (`if`, `for`, `range`, `switch`,
 labels, `defer`), `errors`, `fmt.Sprintf`/`Errorf` with `%w`, the common
 `strings`, `strconv`, `slices` and `sort` functions, `sync.Mutex`, function
-values and closures, channels, `select`, `go` statements and timers
-([Channels and goroutines](channels.md)). Not yet: `sync.WaitGroup`,
-`context`, interfaces other than
+values and closures, channels, `select`, `go` statements,
+`sync.WaitGroup` and timers ([Channels and goroutines](channels.md)). Not
+yet: `sync.RWMutex`, `context`, interfaces other than
 `error`, type switches and assertions, generics, imports of your own
 packages.

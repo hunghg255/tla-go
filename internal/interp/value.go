@@ -278,6 +278,16 @@ func equalValues(a, b Value) bool {
 			return av == bv
 		}
 		return isNilValue(b) && av == nil
+	case *MutexObj:
+		if bv, ok := b.(*MutexObj); ok {
+			return av == bv
+		}
+		return isNilValue(b) && av == nil
+	case *WaitGroupObj:
+		if bv, ok := b.(*WaitGroupObj); ok {
+			return av == bv
+		}
+		return isNilValue(b) && av == nil
 	case TimerVal:
 		if bv, ok := b.(TimerVal); ok {
 			return av.Ch == bv.Ch
@@ -305,6 +315,10 @@ func isNilValue(v Value) bool {
 	case *ErrorObj:
 		return v == nil
 	case *ChanObj:
+		return v == nil
+	case *MutexObj:
+		return v == nil
+	case *WaitGroupObj:
 		return v == nil
 	case TimerVal:
 		return v.Ch == nil
@@ -425,7 +439,17 @@ func format(b *strings.Builder, v Value) {
 		b.WriteString("error(")
 		b.WriteString(strconv.Quote(errorMessage(v)))
 		b.WriteString(")")
+	case *WaitGroupObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString(formatWaitGroup(v))
 	case *MutexObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
 		if v.Held {
 			b.WriteString("locked")
 		} else {

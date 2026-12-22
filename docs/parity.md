@@ -39,7 +39,9 @@ done; unticked ones are the roadmap, most valuable first in each section.
       ready `select` case is tried (`choosing` in schedules); `//tla:fair`
       on a goroutine's function. Native engine only; no replay. See
       [channels.md](channels.md).
-- [ ] `sync.WaitGroup`, `sync.RWMutex`, `sync.Cond`, `context`.
+- [x] `sync.WaitGroup` (`Add`, `Done`, `Wait`, `Go`), with Go's panics
+      for a negative counter and for reuse before `Wait` returns.
+- [ ] `sync.RWMutex`, `sync.Cond`, `context`.
 - [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.

@@ -54,19 +54,19 @@ Semantics to know:
   Two states differ when their functions differ, or their closures
   captured different variables or values.
 
-- **Channels, `select`, `go` statements and timers** run as Go's runtime
-  runs them, in every order the goroutines can run
+- **Channels, `select`, `go` statements, `sync.WaitGroup` and timers**
+  run as Go's runtime and package sync run them, in every order the goroutines can run
   ([Channels and goroutines](channels.md)). Native engine only.
 
-Not supported yet: `sync.WaitGroup`, `sync.Cond`, `sync.RWMutex`,
+Not supported yet: `sync.Cond`, `sync.RWMutex`,
 `context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set
 of every function to try), interfaces other than `error` (and type
 switches and assertions), generics (generic functions are skipped),
 `goto`, calls to packages other than those listed above (including your
-own packages), `sync.WaitGroup`, `sync.RWMutex`, timers and the rest of
-`time` beyond the clock (below), `math/rand`.
+own packages), the rest of `time` beyond the clock and timers (below),
+`math/rand`.
 
 ## Time
 

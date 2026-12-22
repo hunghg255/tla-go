@@ -1,7 +1,7 @@
 # Channels, goroutines and timers
 
-tla-go runs channels, `select`, `go` statements and timers the way Go's
-runtime does. It also tries every order in which the goroutines can run.
+tla-go runs channels, `select`, `go` statements, `sync.WaitGroup` and
+timers the way Go's runtime does. It also tries every order in which the goroutines can run.
 The native engine runs them. The TLA+ translator and the replay do not
 (see [below](#what-the-check-does-not-do)).
 
@@ -78,9 +78,10 @@ State 4: <Run() resumes [task 3]>
 Replay it: tla-go testdata/models/chan_pool_bug.go --replay 'Run(); resume 1; resume 3'
 ```
 
-The fix is to wait, here with a `done` channel that each worker sends on
-when it finishes. [chan_pool_done.go](../testdata/models/chan_pool_done.go)
-passes.
+The fix is to wait for the workers, with a `sync.WaitGroup`
+([wg_wait.go](../testdata/models/wg_wait.go)) or a `done` channel that
+each worker sends on when it finishes
+([chan_pool_done.go](../testdata/models/chan_pool_done.go)). Both pass.
 
 ## How steps work
 
@@ -123,6 +124,31 @@ just as at `tla.Yield()`.
 A channel prints as its buffer and capacity: `chan[1, 2] (cap 2)`, or
 `chan[] (cap 0, closed)`. A goroutine is named by its call, `go
 worker(1)`, with channel arguments written `chan`.
+
+## WaitGroup
+
+`sync.WaitGroup` runs as package sync runs it:
+
+- `wg.Add(n)` and `wg.Done()` move the counter. A counter below zero
+  panics with `sync: negative WaitGroup counter`, a runtime error.
+- `wg.Wait()` returns at once when the counter is zero. Otherwise it
+  blocks the call (`blocked in WaitGroup.Wait`). When the counter reaches
+  zero, every blocked `Wait` is released together (`ready to go on after
+  its WaitGroup.Wait`). If the counter goes up again before a released
+  `Wait` returns, Go panics with `sync: WaitGroup is reused before
+  previous Wait has returned`, and so does the check.
+- `wg.Go(f)` (Go 1.25 and later) is `wg.Add(1)` and a goroutine that
+  runs `f` and then calls `wg.Done()`.
+- `&wg`, a `*sync.WaitGroup` parameter or field, and a closure that
+  captures `wg` all name the same wait group.
+
+`wg.Wait()` blocks only as a statement of an action or of a goroutine,
+like a channel operation.
+
+[wg_add_late.go](../testdata/models/wg_add_late.go) shows a common
+mistake: it calls `wg.Add(1)` inside the goroutine, so `Wait` can run
+before any `Add` and return at once. [wg_wait.go](../testdata/models/wg_wait.go)
+is the pool from the top of this page fixed with a `WaitGroup`.
 
 ## Timers
 
@@ -216,8 +242,7 @@ says how many ways there are.
 - Rules read channels (`len`, `cap`, comparing with nil) but don't send,
   receive or start goroutines.
 - Channels and timers can't be map keys.
-- Not yet: `sync.WaitGroup`, `sync.Cond`, `sync.RWMutex`, `context`,
-  `time.AfterFunc`. Use a `done` channel in place of a `WaitGroup`.
+- Not yet: `sync.Cond`, `sync.RWMutex`, `context`, `time.AfterFunc`.
 
 ## What the check does not do
 

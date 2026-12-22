@@ -497,12 +497,27 @@ func (in *Interp) selectClause(t *Task, s *ast.SelectStmt, sc *Scope, label stri
 
 // spawn runs a go statement: the function and its arguments are evaluated
 // now, and the call becomes a task that starts at a later step.
-func (in *Interp) spawn(s *ast.GoStmt, sc *Scope, parent *Task) {
+func (in *Interp) spawn(s *ast.GoStmt, sc *Scope) {
 	if in.cur == nil {
 		in.unsupported(s, "a go statement in a rule")
 	}
-	fn := in.resolve(s.Call, sc)
-	args := in.args(s.Call, sc)
+	in.startGoroutine(s, s.Call, in.resolve(s.Call, sc), in.args(s.Call, sc), nil)
+}
+
+// spawnFunc runs wg.Go(f): f on a goroutine that calls wg.Done when it
+// returns.
+func (in *Interp) spawnFunc(call *ast.CallExpr, f Value, wg *WaitGroupObj) {
+	if in.cur == nil {
+		in.unsupported(call, "WaitGroup.Go in a rule")
+	}
+	in.startGoroutine(call, call, in.funcCallable(call, f), nil, wg)
+}
+
+// startGoroutine adds a task for a goroutine to the state being built. A
+// goroutine is as fair as the call that starts it, unless its function
+// has a fairness directive of its own.
+func (in *Interp) startGoroutine(s ast.Node, at *ast.CallExpr, fn *callable, args []Value, wg *WaitGroupObj) {
+	parent := in.running
 	var node ast.Node
 	var name string
 	var recv Value
@@ -518,7 +533,9 @@ func (in *Interp) spawn(s *ast.GoStmt, sc *Scope, parent *Task) {
 	default:
 		in.unsupported(s, "go %s: a goroutine must run a function of the model or a function literal", fn.name)
 	}
-	t := in.newCallTask(node, recv, args, s.Call, env)
+	t := in.newCallTask(node, recv, args, at, env)
+	t.WG = wg
+	t.GoAt = s
 	t.Go = true
 	t.Fresh = true
 	t.Action = -1
@@ -702,6 +719,11 @@ func (in *Interp) Blocked(t *Task) string {
 	}
 	what := "receive"
 	switch op.Node.(type) {
+	case *ast.ExprStmt:
+		if op.Chosen >= 0 {
+			return "ready to go on after its WaitGroup.Wait"
+		}
+		return "blocked in WaitGroup.Wait"
 	case *ast.SelectStmt:
 		what = "select"
 	case *ast.SendStmt:

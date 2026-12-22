@@ -79,8 +79,14 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 		if p, ok := recvType.(*types.Pointer); ok {
 			recvType = p.Elem()
 		}
+		if isWaitGroup(recvType) {
+			return in.waitGroupCall(call, f.X, method.Name(), sc)
+		}
 		if model.IsMutex(recvType) {
 			mu, ok := in.eval(f.X, sc).(*MutexObj)
+			if ok && mu == nil {
+				in.runtimeErr(call, "invalid memory address or nil pointer dereference")
+			}
 			if !ok {
 				if p, isPtr := in.eval(f.X, sc).(PtrVal); isPtr && p.Target == nil {
 					in.runtimeErr(call, "invalid memory address or nil pointer dereference")
@@ -690,6 +696,9 @@ func sliceOfStrings(ss []string) SliceVal {
 }
 
 func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
+	if v, ok := in.waitGroupLibrary(call, name, a); ok {
+		return v
+	}
 	if v, ok := in.timerLibrary(call, name, a); ok {
 		return v
 	}

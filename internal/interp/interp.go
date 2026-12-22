@@ -39,7 +39,8 @@ type Interp struct {
 	clock    int                       // the clock of the state being run
 	oldClock int                       // and of the state before the step, for tla.Old
 
-	cur *State // the state a step is building: goroutines and blocked calls live in it
+	cur     *State // the state a step is building: goroutines and blocked calls live in it
+	running *Task  // the call the step runs, which a go statement's goroutine takes its fairness from
 
 	// the choices of the step being run (see choose)
 	choices   []int
@@ -165,6 +166,12 @@ func (in *Interp) typeOf(e ast.Expr) types.Type {
 func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	if model.IsMutex(t) {
 		return &MutexObj{}
+	}
+	if isWaitGroup(t) {
+		return &WaitGroupObj{}
+	}
+	if v, ok := syncPtrZero(t); ok {
+		return v
 	}
 	if model.IsTime(t) {
 		return TimeVal{}
@@ -339,7 +346,14 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 	case *ast.SliceExpr:
 		return in.slice(e, sc)
 	case *ast.StarExpr:
-		p, ok := in.eval(e.X, sc).(PtrVal)
+		v := in.eval(e.X, sc)
+		if isSyncObj(v) {
+			if isNilValue(v) {
+				in.runtimeErr(e, "invalid memory address or nil pointer dereference")
+			}
+			return v
+		}
+		p, ok := v.(PtrVal)
 		if !ok {
 			in.unsupported(e, "dereferencing this pointer")
 		}
@@ -401,7 +415,11 @@ func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
 			}
 			return PtrVal{Target: sv}
 		}
-		sv, ok := in.eval(x, sc).(*StructVal)
+		v := in.eval(x, sc)
+		if isSyncObj(v) {
+			return v // &mu, &wg: the object is its own address
+		}
+		sv, ok := v.(*StructVal)
 		if !ok {
 			in.unsupported(e, "pointers to values other than structs")
 		}
@@ -571,7 +589,11 @@ func compareResult(op token.Token, c int) bool {
 
 func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Value {
 	if p, ok := t.Underlying().(*types.Pointer); ok { // &T elided in []*T{{...}}
-		sv, ok := in.compositeLit(e, p.Elem(), sc).(*StructVal)
+		v := in.compositeLit(e, p.Elem(), sc)
+		if isSyncObj(v) {
+			return v
+		}
+		sv, ok := v.(*StructVal)
 		if !ok {
 			in.unsupported(e, "pointers to values other than structs")
 		}
@@ -582,6 +604,9 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 			return in.compositeLit(lit, et, sc)
 		}
 		return in.typed(copyValue(in.eval(x, sc)), et, x)
+	}
+	if model.IsMutex(t) || isWaitGroup(t) {
+		return in.Zero(t, e) // sync.Mutex{}, sync.WaitGroup{}: a fresh zero
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Struct:

@@ -104,7 +104,7 @@ type Model struct {
 	NodeIDs     map[ast.Node]int
 	TimeUse     ast.Node                   // the first use of time.Now, Since, Until, Sleep or a timer; the model then has a clock
 	GoFairness  map[*ast.FuncDecl]Fairness // //tla:fair on a function that goroutines run
-	ChanUse     ast.Node                   // the first channel, go statement or select; the replay cannot follow them
+	ChanUse     ast.Node                   // the first channel, go statement, select or WaitGroup; the replay cannot follow them
 	Nodes       []ast.Node
 	Consts      map[*types.Named][]*types.Const
 }
@@ -570,8 +570,15 @@ func (m *Model) findTimeUse() {
 					m.ChanUse = n
 				}
 			case ast.Expr:
-				if tv, ok := m.Info.Types[n]; ok && m.ChanUse == nil {
-					if _, ok := tv.Type.Underlying().(*types.Chan); ok {
+				if tv, ok := m.Info.Types[n]; ok && m.ChanUse == nil && tv.Type != nil {
+					t := tv.Type
+					if p, ok := t.(*types.Pointer); ok {
+						t = p.Elem()
+					}
+					_, isChan := t.Underlying().(*types.Chan)
+					named, _ := t.(*types.Named)
+					isWG := named != nil && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync" && named.Obj().Name() == "WaitGroup"
+					if isChan || isWG {
 						m.ChanUse = n
 					}
 				}
