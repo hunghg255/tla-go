@@ -12,7 +12,7 @@ Go API, `tla/` the package models import, and `internal/` the engine:
 | `internal/tlc` | Finds or downloads the pinned TLC jar, runs TLC, parses its verdict |
 | `internal/replay` | Runs a trace on the compiled Go code and compares every state |
 | `internal/cli` | The command line |
-| `site/` | Builds the website from `docs/` (its own module; published by `.github/workflows/pages.yml`) |
+| `site/` | Builds the website from `docs/`, and its playground: `site/playground/` is the checker compiled to WebAssembly (its own module; published by `.github/workflows/pages.yml`) |
 
 ## Rules
 
@@ -43,6 +43,13 @@ gofmt -l . && go vet ./... && go test ./...
 
 ```bash
 TLA_GO_TLC_TESTS=1 go test -count=1 ./...
+```
+
+After a change to the interpreter, fuzz it against the Go compiler, and
+teach the generator (`internal/replay/fuzz_gen_test.go`) any Go you add:
+
+```bash
+TLA_GO_FUZZ=50 TLA_GO_FUZZ_SEED=1000 go test -run Fuzz -timeout 30m ./internal/replay
 ```
 
 ## Style

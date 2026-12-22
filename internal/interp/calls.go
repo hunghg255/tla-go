@@ -1,10 +1,11 @@
 package interp
 
 import (
-	"fmt"
 	"go/ast"
 	"go/types"
+	"math"
 	"math/bits"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -393,6 +394,15 @@ func (in *Interp) CallRule(decl *ast.FuncDecl, s, old *State) (v Value, err erro
 	return in.callUser(decl, decl, nil, nil), nil
 }
 
+// toFloat converts an integer in one rounding: by way of float64, a
+// float32 would be rounded twice.
+func toFloat[T int64 | uint64](x T, t types.Type) float64 {
+	if b := t.Underlying().(*types.Basic); b.Kind() == types.Float32 {
+		return float64(float32(x))
+	}
+	return float64(x)
+}
+
 func (in *Interp) convert(at ast.Node, v Value, t types.Type) Value {
 	v = in.typed(v, t, at)
 	switch u := t.Underlying().(type) {
@@ -402,18 +412,32 @@ func (in *Interp) convert(at ast.Node, v Value, t types.Type) Value {
 		case int64:
 			switch {
 			case info&types.IsString != 0:
+				if x != int64(rune(x)) {
+					return string(rune(-1))
+				}
 				return string(rune(x))
 			case info&types.IsFloat != 0:
-				return float64(x)
+				return toFloat(x, t)
 			case info&types.IsInteger != 0:
 				return wrap(x, t)
 			}
+		case uint64:
+			switch {
+			case info&types.IsString != 0:
+				return string(rune(-1)) // no code point is that large
+			case info&types.IsFloat != 0:
+				return toFloat(x, t)
+			case info&types.IsInteger != 0:
+				return wrap(int64(x), t)
+			}
 		case float64:
 			switch {
+			case info&types.IsUnsigned != 0 && x > math.MaxInt64:
+				return wrap(int64(uint64(x)), t)
 			case info&types.IsInteger != 0:
 				return wrap(int64(x), t)
 			case info&types.IsFloat != 0:
-				return x
+				return roundFloat(x, t)
 			}
 		case string, bool:
 			return x
@@ -465,18 +489,39 @@ func (in *Interp) convert(at ast.Node, v Value, t types.Type) Value {
 
 // ---- builtins ----
 
-func growCap(old, needed int) int {
-	c := old * 2
-	if old >= 256 {
-		c = old + (old+3*256)/4
+// growCap is the capacity append gives a slice of capacity old that must
+// hold needed elements. It depends on the runtime's allocation sizes, and
+// decides which slices share an array later, so the runtime itself is asked.
+func growCap(old, needed int, elem types.Type) int {
+	size := goSizes.Sizeof(elem)
+	word := reflect.TypeOf(byte(0))
+	if hasPointers(elem) {
+		word, size = reflect.TypeOf((*byte)(nil)), size/8
 	}
-	if c < needed {
-		c = needed
-	}
-	return c
+	s := reflect.MakeSlice(reflect.SliceOf(reflect.ArrayOf(int(size), word)), old, old)
+	return reflect.AppendSlice(s, reflect.MakeSlice(s.Type(), needed-old, needed-old)).Cap()
 }
 
-func appendValues(s SliceVal, vals []Value) SliceVal {
+var goSizes = types.SizesFor("gc", "amd64")
+
+func hasPointers(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&types.IsString != 0
+	case *types.Array:
+		return u.Len() > 0 && hasPointers(u.Elem())
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if hasPointers(u.Field(i).Type()) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func appendValues(s SliceVal, vals []Value, elem types.Type) SliceVal {
 	if len(vals) == 0 {
 		return s
 	}
@@ -488,7 +533,7 @@ func appendValues(s SliceVal, vals []Value) SliceVal {
 		return s
 	}
 	n := s.Len + len(vals)
-	c := growCap(s.Cap, n)
+	c := growCap(s.Cap, n, elem)
 	elems := make([]Value, c)
 	copy(elems, s.elems())
 	copy(elems[s.Len:], vals)
@@ -555,8 +600,11 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 			}
 		}
 		// fill the zero tail lazily created by growCap
-		out := appendValues(s, vals)
 		et := in.typeOf(call).Underlying().(*types.Slice).Elem()
+		out := appendValues(s, vals, et)
+		if out.Arr == nil {
+			return out // nothing appended to a nil slice
+		}
 		for i := out.Off + out.Len; i < len(out.Arr.Elems); i++ {
 			if out.Arr.Elems[i] == nil {
 				out.Arr.Elems[i] = in.Zero(et, call)
@@ -786,50 +834,11 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		}
 		return Nil{}
 	case "fmt.Sprintf":
-		return in.sprintf(call, s(0), a[1:])
-	case "fmt.Sprint":
-		var b strings.Builder
-		for i, v := range a {
-			_, isStr := v.(string)
-			_, prevStr := Value(nil), true
-			if i > 0 {
-				_, prevStr = a[i-1].(string)
-			}
-			if i > 0 && !isStr && !prevStr {
-				b.WriteString(" ")
-			}
-			b.WriteString(plain(v))
-		}
-		return b.String()
-	case "fmt.Sprintln":
-		parts := make([]string, len(a))
-		for i, v := range a {
-			parts[i] = plain(v)
-		}
-		return strings.Join(parts, " ") + "\n"
+		return in.sprintf(call, s(0), a[1:], in.argTypes(call, len(a))[1:])
+	case "fmt.Sprint", "fmt.Sprintln":
+		return in.sprint(call, a, in.argTypes(call, len(a)), name == "fmt.Sprintln")
 	case "fmt.Errorf":
-		e := &ErrorObj{Msg: in.sprintf(call, s(0), a[1:])}
-		if strings.Contains(s(0), "%w") {
-			verbs := 0
-			format := s(0)
-			for i := 0; i < len(format)-1; i++ {
-				if format[i] == '%' {
-					if format[i+1] == '%' {
-						i++
-						continue
-					}
-					j := i + 1
-					for j < len(format) && strings.ContainsRune("+-# 0123456789.", rune(format[j])) {
-						j++
-					}
-					if j < len(format) && format[j] == 'w' && verbs+1 < len(a) {
-						e.Wrap = a[verbs+1]
-					}
-					verbs++
-				}
-			}
-		}
-		return e
+		return in.errorf(call, s(0), a[1:], in.argTypes(call, len(a))[1:])
 	case "fmt.Println", "fmt.Printf", "fmt.Print":
 		return Tuple{}
 	case "slices.Contains":
@@ -912,108 +921,6 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	}
 	in.unsupported(call, "the library function %s", name)
 	return nil
-}
-
-// plain formats a value as fmt's %v would.
-func plain(v Value) string {
-	switch v := v.(type) {
-	case string:
-		return v
-	case *ErrorObj:
-		if v == nil {
-			return "<nil>"
-		}
-		return v.Msg
-	case Nil:
-		return "<nil>"
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case bool:
-		return strconv.FormatBool(v)
-	case float64:
-		return strconv.FormatFloat(v, 'g', -1, 64)
-	case SliceVal:
-		parts := make([]string, 0, v.Len)
-		for _, e := range v.elems() {
-			parts = append(parts, plain(e))
-		}
-		return "[" + strings.Join(parts, " ") + "]"
-	case *StructVal:
-		parts := make([]string, len(v.Fields))
-		for i, f := range v.Fields {
-			parts[i] = plain(f)
-		}
-		return "{" + strings.Join(parts, " ") + "}"
-	case *MapObj:
-		var parts []string
-		for _, e := range v.SortedEntries() {
-			parts = append(parts, plain(e.Key)+":"+plain(e.Val))
-		}
-		return "map[" + strings.Join(parts, " ") + "]"
-	}
-	return Format(v)
-}
-
-func (in *Interp) sprintf(call *ast.CallExpr, format string, args []Value) string {
-	var b strings.Builder
-	ai := 0
-	for i := 0; i < len(format); i++ {
-		c := format[i]
-		if c != '%' {
-			b.WriteByte(c)
-			continue
-		}
-		j := i + 1
-		for j < len(format) && strings.ContainsRune("+-# 0123456789.", rune(format[j])) {
-			j++
-		}
-		if j >= len(format) {
-			b.WriteString(format[i:])
-			break
-		}
-		verb := format[j]
-		flags := format[i+1 : j]
-		i = j
-		if verb == '%' {
-			b.WriteByte('%')
-			continue
-		}
-		if ai >= len(args) {
-			fmt.Fprintf(&b, "%%!%c(MISSING)", verb)
-			continue
-		}
-		v := args[ai]
-		ai++
-		spec := "%" + flags + string(verb)
-		switch verb {
-		case 'v', 's', 'w':
-			if verb == 'w' {
-				spec = "%" + flags + "v"
-			}
-			fmt.Fprintf(&b, spec, plain(v))
-		case 'q':
-			fmt.Fprintf(&b, spec, plain(v))
-		case 'd', 'x', 'X', 'o', 'b', 'c', 'U':
-			if n, ok := v.(int64); ok {
-				fmt.Fprintf(&b, spec, n)
-			} else {
-				fmt.Fprintf(&b, "%%!%c(%s)", verb, plain(v))
-			}
-		case 'f', 'g', 'e':
-			if f, ok := v.(float64); ok {
-				fmt.Fprintf(&b, spec, f)
-			} else {
-				fmt.Fprintf(&b, "%%!%c(%s)", verb, plain(v))
-			}
-		case 't':
-			fmt.Fprintf(&b, spec, v)
-		case 'T':
-			b.WriteString("?")
-		default:
-			in.unsupported(call, "the format verb %%%c", verb)
-		}
-	}
-	return b.String()
 }
 
 // ErrorIs is errors.Is on two values.

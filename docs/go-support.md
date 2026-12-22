@@ -29,10 +29,14 @@ never guesses. `tla-go --explain` lists what is checked.
 
 Semantics to know:
 
-- **Slices are values in the state.** Two states that differ only in a
-  slice's capacity or backing array are one state; an empty slice is the
-  same as `nil` and prints as `nil`. Within one step, slices share their
-  backing array exactly as in Go (`append` within capacity included).
+- **Slices share their array as in Go**, across steps too: `append` within
+  capacity overwrites what another slice shows. Capacity grows as the Go
+  runtime grows it. But capacity is not part of a state's identity, and
+  neither is `nil` against empty (both print as `nil`): when two ways lead
+  to states that differ only there, tla-go goes on from the first.
+- **`fmt` prints what Go prints**, `String` and `Error` methods included.
+  It stops with `unsupported` where Go prints an address (a pointer inside
+  a struct), and at `%T`, `%p` and `%#v`.
 - **Aliasing is kept.** Two names for one map or one struct (through a
   pointer) see each other's changes, across steps too.
 - **Maps are iterated in key order**, not at random. A bug that needs
@@ -68,6 +72,10 @@ The Go spec leaves one order open: in `n += f()` or `n + f()`, where `f`
 changes `n`, tla-go reads `n` first, and the Go compiler usually calls `f`
 first. Write `d := f(); n += d` to fix the order.
 
+The native engine is fuzzed against the Go compiler: random programs run
+on both, and every variable must agree after every step
+([How it works](how-it-works.md#checked-against-the-compiler)).
+
 Not supported yet: `sync.Cond`,
 `context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
@@ -92,7 +100,8 @@ the clock or `time.Time`.
 The translator covers what the native engine does, except:
 
 - floating-point numbers, ordering of strings, ranging over a string,
-  three-index slices;
+  three-index slices, slices that share an array (they are values there);
+  integers above the largest `int64`;
 - pointers, except a method's pointer receiver (translated as an alias of
   the variable it points to);
 - `defer`, except `defer mu.Unlock()` in an action's own body;

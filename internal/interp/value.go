@@ -13,6 +13,7 @@ import (
 // Value is one Go value as the interpreter holds it:
 //
 //	int64, float64, bool, string   numbers, booleans and strings
+//	uint64                         an unsigned integer too large for int64
 //	Nil                            nil of an interface or error
 //	SliceVal                       a slice header over an *ArrayObj
 //	*ArrayVal                      a Go array (a value type)
@@ -134,7 +135,13 @@ func writeKey(b *strings.Builder, v Value) {
 	case int64:
 		b.WriteString("i")
 		b.WriteString(strconv.FormatInt(v, 10))
+	case uint64:
+		b.WriteString("i")
+		b.WriteString(strconv.FormatUint(v, 10))
 	case float64:
+		if v == 0 {
+			v = 0 // -0 is the same key
+		}
 		b.WriteString("f")
 		b.WriteString(strconv.FormatFloat(v, 'g', -1, 64))
 	case bool:
@@ -180,7 +187,19 @@ func compareValues(a, b Value) int {
 		if bv, ok := b.(TimeVal); ok {
 			return a.T.Compare(bv.T)
 		}
+	case uint64: // larger than any int64
+		bv, ok := b.(uint64)
+		switch {
+		case !ok || a > bv:
+			return 1
+		case a < bv:
+			return -1
+		}
+		return 0
 	case int64:
+		if _, ok := b.(uint64); ok {
+			return -1
+		}
 		if bv, ok := b.(int64); ok {
 			switch {
 			case a < bv:
@@ -351,10 +370,36 @@ func Format(v Value) string {
 	return b.String()
 }
 
-func format(b *strings.Builder, v Value) {
+func format(b *strings.Builder, v Value) { (&printer{b: b}).format(v) }
+
+// printer remembers the pointers, maps and slices it is inside, to print
+// "..." where a value leads back to itself.
+type printer struct {
+	b    *strings.Builder
+	path []any
+}
+
+// enter reports whether key is new on the path, and adds it.
+func (p *printer) enter(key any) bool {
+	for _, k := range p.path {
+		if k == key {
+			p.b.WriteString("...")
+			return false
+		}
+	}
+	p.path = append(p.path, key)
+	return true
+}
+
+func (p *printer) leave() { p.path = p.path[:len(p.path)-1] }
+
+func (p *printer) format(v Value) {
+	b := p.b
 	switch v := v.(type) {
 	case int64:
 		b.WriteString(strconv.FormatInt(v, 10))
+	case uint64:
+		b.WriteString(strconv.FormatUint(v, 10))
 	case float64:
 		if v == math.Trunc(v) && math.Abs(v) < 1e15 {
 			b.WriteString(strconv.FormatFloat(v, 'f', 1, 64))
@@ -368,16 +413,19 @@ func format(b *strings.Builder, v Value) {
 	case Nil, nil:
 		b.WriteString("nil")
 	case SliceVal:
-		if v.Arr == nil {
+		if v.Len == 0 {
 			b.WriteString("nil")
 			return
 		}
 		b.WriteString("[")
-		for i, e := range v.elems() {
-			if i > 0 {
-				b.WriteString(", ")
+		if p.enter(v) {
+			for i, e := range v.elems() {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				p.format(e)
 			}
-			format(b, e)
+			p.leave()
 		}
 		b.WriteString("]")
 	case *ArrayVal:
@@ -386,7 +434,7 @@ func format(b *strings.Builder, v Value) {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			format(b, e)
+			p.format(e)
 		}
 		b.WriteString("]")
 	case *MapObj:
@@ -395,13 +443,16 @@ func format(b *strings.Builder, v Value) {
 			return
 		}
 		b.WriteString("{")
-		for i, e := range v.SortedEntries() {
-			if i > 0 {
-				b.WriteString(", ")
+		if p.enter(v) {
+			for i, e := range v.SortedEntries() {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				p.format(e.Key)
+				b.WriteString(": ")
+				p.format(e.Val)
 			}
-			format(b, e.Key)
-			b.WriteString(": ")
-			format(b, e.Val)
+			p.leave()
 		}
 		b.WriteString("}")
 	case *StructVal:
@@ -418,7 +469,7 @@ func format(b *strings.Builder, v Value) {
 				b.WriteString(st.Field(i).Name())
 				b.WriteString(": ")
 			}
-			format(b, f)
+			p.format(f)
 		}
 		b.WriteString("}")
 	case PtrVal:
@@ -427,7 +478,10 @@ func format(b *strings.Builder, v Value) {
 			return
 		}
 		b.WriteString("&")
-		format(b, v.Target)
+		if p.enter(v.Target) {
+			p.format(v.Target)
+			p.leave()
+		}
 	case *ErrorObj:
 		if v == nil {
 			b.WriteString("nil")
@@ -442,7 +496,7 @@ func format(b *strings.Builder, v Value) {
 			return
 		}
 		b.WriteString("&")
-		format(b, v.Obj)
+		p.format(v.Obj)
 	case *WaitGroupObj:
 		b.WriteString(formatWaitGroup(v))
 	case *RWMutexObj:
@@ -477,7 +531,7 @@ func format(b *strings.Builder, v Value) {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			format(b, e)
+			p.format(e)
 		}
 		b.WriteString(")")
 	default:

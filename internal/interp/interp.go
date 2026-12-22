@@ -8,6 +8,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"math"
 	"strconv"
 
 	"github.com/hunghg255/tla-go/internal/model"
@@ -238,7 +239,7 @@ func basicInfo(t types.Type) types.BasicInfo {
 func isUnsigned(t types.Type) bool { return basicInfo(t)&types.IsUnsigned != 0 }
 
 // wrap makes an int result overflow as the Go type does.
-func wrap(v int64, t types.Type) int64 {
+func wrap(v int64, t types.Type) Value {
 	b, ok := t.Underlying().(*types.Basic)
 	if !ok {
 		return v
@@ -256,6 +257,16 @@ func wrap(v int64, t types.Type) int64 {
 		return int64(uint16(v))
 	case types.Uint32:
 		return int64(uint32(v))
+	case types.Uint, types.Uint64, types.Uintptr:
+		return uintValue(uint64(v))
+	}
+	return v
+}
+
+// roundFloat makes a float result as precise as its Go type.
+func roundFloat(v float64, t types.Type) float64 {
+	if b, ok := t.Underlying().(*types.Basic); ok && b.Kind() == types.Float32 {
+		return float64(float32(v))
 	}
 	return v
 }
@@ -271,20 +282,23 @@ func (in *Interp) constValue(tv types.TypeAndValue) Value {
 	case constant.Int:
 		if info&types.IsFloat != 0 {
 			f, _ := constant.Float64Val(v)
-			return f
+			return roundFloat(f, tv.Type)
 		}
 		if i, ok := constant.Int64Val(v); ok {
 			return i
 		}
 		u, _ := constant.Uint64Val(v)
-		return int64(u)
+		return uintValue(u)
 	case constant.Float:
 		if info&types.IsInteger != 0 {
-			i, _ := constant.Int64Val(constant.ToInt(v))
-			return i
+			if i, ok := constant.Int64Val(constant.ToInt(v)); ok {
+				return i
+			}
+			u, _ := constant.Uint64Val(constant.ToInt(v))
+			return uintValue(u)
 		}
 		f, _ := constant.Float64Val(v)
-		return f
+		return roundFloat(f, tv.Type)
 	}
 	return Nil{}
 }
@@ -303,6 +317,8 @@ func (in *Interp) evalInt(e ast.Expr, sc *Scope) int64 {
 	switch v := in.eval(e, sc).(type) {
 	case int64:
 		return v
+	case uint64:
+		return math.MaxInt64 // beyond any length or index, as it is
 	case float64:
 		return int64(v)
 	}
@@ -442,6 +458,9 @@ func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
 	}
 	v := in.eval(e.X, sc)
 	t := in.typeOf(e)
+	if u, ok := v.(uint64); ok && e.Op != token.ADD {
+		v = int64(u) // the same bits
+	}
 	switch e.Op {
 	case token.NOT:
 		return !v.(bool)
@@ -486,9 +505,15 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 	case token.NEQ:
 		return !equalValues(x, y)
 	}
+	if _, big := y.(uint64); big && (op == token.SHL || op == token.SHR) {
+		y = int64(math.MaxInt64) // a shift count that shifts everything out
+	}
+	if u, ok := x.(uint64); ok {
+		x = int64(u)
+	}
 	switch xv := x.(type) {
 	case int64:
-		yv, ok := y.(int64)
+		yv, ok := intBits(y)
 		if !ok {
 			break
 		}
@@ -517,13 +542,13 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 			}
 			return wrap(xv%yv, rt)
 		case token.AND:
-			return xv & yv
+			return wrap(xv&yv, rt)
 		case token.OR:
-			return xv | yv
+			return wrap(xv|yv, rt)
 		case token.XOR:
 			return wrap(xv^yv, rt)
 		case token.AND_NOT:
-			return xv &^ yv
+			return wrap(xv&^yv, rt)
 		case token.SHL:
 			if yv < 0 {
 				in.runtimeErr(at, "negative shift amount")
@@ -534,7 +559,7 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 				in.runtimeErr(at, "negative shift amount")
 			}
 			if unsigned {
-				return int64(uint64(xv) >> uint64(yv))
+				return uintValue(uint64(xv) >> uint64(yv))
 			}
 			return xv >> uint64(yv)
 		case token.LSS, token.LEQ, token.GTR, token.GEQ:
@@ -558,13 +583,13 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 		}
 		switch op {
 		case token.ADD:
-			return xv + yv
+			return roundFloat(xv+yv, rt)
 		case token.SUB:
-			return xv - yv
+			return roundFloat(xv-yv, rt)
 		case token.MUL:
-			return xv * yv
+			return roundFloat(xv*yv, rt)
 		case token.QUO:
-			return xv / yv
+			return roundFloat(xv/yv, rt)
 		case token.LSS:
 			return xv < yv
 		case token.LEQ:
@@ -744,7 +769,7 @@ func (in *Interp) index(e *ast.IndexExpr, sc *Scope, commaOK bool) Value {
 		if entry != nil {
 			v = entry.Val
 		} else {
-			v = in.Zero(in.typeOf(e), e)
+			v = in.Zero(in.typeOf(e.X).Underlying().(*types.Map).Elem(), e) // e itself is a tuple in v, ok := m[k]
 		}
 		if commaOK {
 			return Tuple{v, entry != nil}

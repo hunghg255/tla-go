@@ -150,6 +150,8 @@ type encoder struct {
 	buf   []byte
 	ids   map[any]int
 	nodes map[ast.Node]int
+
+	slices map[*ArrayObj][]sliceKey // the slices written, by their array
 }
 
 func (e *encoder) byte(b byte) { e.buf = append(e.buf, b) }
@@ -200,6 +202,9 @@ func (e *encoder) value(v Value) {
 	case int64:
 		e.byte('i')
 		e.int(v)
+	case uint64:
+		e.byte('u')
+		e.int(int64(v))
 	case float64:
 		e.byte('f')
 		e.int(int64(math.Float64bits(v)))
@@ -215,8 +220,9 @@ func (e *encoder) value(v Value) {
 	case Nil, nil:
 		e.byte('n')
 	case SliceVal:
-		// Only what the slice shows counts: between steps slices are
-		// compacted (see cloner), so capacity is not part of the state.
+		// What the slice shows counts, and which other slices it overlaps.
+		// Its capacity does not, so that a queue that is popped and pushed
+		// comes back to the same state, and states count as in TLA+.
 		e.byte('l')
 		if v.Arr == nil || v.Len == 0 {
 			e.byte('0')
@@ -225,6 +231,14 @@ func (e *encoder) value(v Value) {
 		if e.seen(sliceKey{v.Arr, v.Off, v.Len}) {
 			return
 		}
+		for _, w := range e.slices[v.Arr] {
+			if v.Off < w.off+w.len && w.off < v.Off+v.Len {
+				e.byte('%')
+				e.int(int64(e.ids[w]))
+				e.int(int64(v.Off - w.off))
+			}
+		}
+		e.slices[v.Arr] = append(e.slices[v.Arr], sliceKey{v.Arr, v.Off, v.Len})
 		e.int(int64(v.Len))
 		for _, x := range v.elems() {
 			e.value(x)
@@ -477,7 +491,7 @@ func (e *encoder) task(t *Task) {
 
 // Encode returns the canonical bytes of a state.
 func (in *Interp) Encode(s *State) []byte {
-	e := &encoder{ids: map[any]int{}, nodes: in.m.NodeIDs, buf: make([]byte, 0, 64)}
+	e := &encoder{slices: map[*ArrayObj][]sliceKey{}, ids: map[any]int{}, nodes: in.m.NodeIDs, buf: make([]byte, 0, 64)}
 	for _, g := range s.Globals {
 		e.value(g)
 	}
@@ -494,7 +508,7 @@ func (in *Interp) Encode(s *State) []byte {
 
 // EncodeGlobals encodes only the variables, for comparing what changed.
 func (in *Interp) EncodeGlobals(s *State) []byte {
-	e := &encoder{ids: map[any]int{}, nodes: in.m.NodeIDs}
+	e := &encoder{slices: map[*ArrayObj][]sliceKey{}, ids: map[any]int{}, nodes: in.m.NodeIDs}
 	for _, g := range s.Globals {
 		e.value(g)
 	}
@@ -513,22 +527,22 @@ type cloner struct{ memo map[any]any }
 func (c *cloner) value(v Value) Value {
 	switch v := v.(type) {
 	case SliceVal:
-		// Slices are compacted: a fresh array holding exactly what the
-		// slice shows. Two slices with the same view keep sharing it. An
-		// empty slice becomes nil, as in TLA+, where both are <<>>.
-		if v.Arr == nil || v.Len == 0 {
-			return SliceVal{}
+		// The whole backing array is copied once, so slices that share it
+		// still do, and append still finds its spare capacity.
+		if v.Arr == nil {
+			return v
 		}
-		key := sliceKey{v.Arr, v.Off, v.Len}
-		if done, ok := c.memo[key]; ok {
-			return SliceVal{Arr: done.(*ArrayObj), Len: v.Len, Cap: v.Len}
+		arr, ok := c.memo[v.Arr].(*ArrayObj)
+		if !ok {
+			arr = &ArrayObj{Elems: make([]Value, len(v.Arr.Elems))}
+			c.memo[v.Arr] = arr
+			for i, x := range v.Arr.Elems {
+				if x != nil {
+					arr.Elems[i] = c.value(x)
+				}
+			}
 		}
-		arr := &ArrayObj{Elems: make([]Value, v.Len)}
-		c.memo[key] = arr
-		for i, x := range v.elems() {
-			arr.Elems[i] = c.value(x)
-		}
-		return SliceVal{Arr: arr, Len: v.Len, Cap: v.Len}
+		return SliceVal{Arr: arr, Off: v.Off, Len: v.Len, Cap: v.Cap}
 	case *ArrayVal:
 		if done, ok := c.memo[v]; ok {
 			return done.(*ArrayVal)
