@@ -33,6 +33,8 @@ Go API, `tla/` the package models import, and `internal/` the engine:
   `TLA_GO_TLC_TESTS=1 go test ./...` before you push.
 - Keep the output TLC-like and stable: users and agents parse it.
 - Document every new option or directive in `docs/` (and `docs/llms.txt`),
+  translate the change in `docs/vi/` (the site's build fails when the
+  headings or the code differ; its other text is in `site/vietnamese.go`),
   and update `docs/parity.md` when you close a gap with tla-py or tla-ts.
 
 ## Verifying changes

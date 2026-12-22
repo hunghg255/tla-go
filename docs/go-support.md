@@ -24,7 +24,7 @@ never guesses. `tla-go --explain` lists what is checked.
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.Unwrap`, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
-| `sync` | `Mutex.Lock`, `Unlock`, `TryLock` on package-level mutexes and mutex fields |
+| `sync` | `Mutex`, `RWMutex` and `WaitGroup`: variables, fields, embedded fields and pointers |
 | `tla` | `Yield`, `Assume`, `Old` |
 
 Semantics to know:
@@ -90,8 +90,9 @@ own packages), the rest of `time` beyond the clock and timers (below),
 
 `time.Now`, `Since`, `Until`, `Sleep`, `time.Time` and `time.Duration`
 run on a logical clock that tla-go moves: see [Logical time](time.md). The
-methods of `Time` and `Duration` are the time package's own. `time.After`,
-timers, `time.Unix`, `time.Date`, `AddDate`, `Format` and `Parse` are not
+methods of `Time` and `Duration` are the time package's own. Timers
+(`time.After`, `NewTimer`, `NewTicker`) run on the same clock.
+`time.Unix`, `time.Date`, `AddDate`, `Format` and `Parse` are not
 supported yet. The TLA+ translator takes durations (they are ints) but not
 the clock or `time.Time`.
 

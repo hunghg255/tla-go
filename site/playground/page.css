@@ -58,7 +58,12 @@
 .command { display: flex; gap: 0.6rem; align-items: start; }
 .command code { flex: 1; white-space: pre-wrap; color: var(--ink); padding: 0.5rem 0.7rem; }
 
+#graph { touch-action: pan-x pan-y; }
 #graph svg { display: block; }
+.zoom { position: sticky; top: 0; left: 0; width: 100%; z-index: 1; display: flex; justify-content: flex-end; gap: 0.3rem; pointer-events: none; }
+.zoom button { flex: none; pointer-events: auto; height: 2.4rem; min-width: 2.4rem; margin: 0.5rem 0 0; font: inherit; font-size: 0.95rem; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; cursor: pointer; }
+.zoom button:last-child { padding: 0 0.7rem; margin-right: 0.6rem; }
+.zoom button:hover { border-color: var(--state); }
 .node rect { fill: var(--surface); stroke: var(--rule); stroke-width: 1.5; }
 .node text, .edge text { font: 400 12px var(--mono); fill: var(--ink); }
 .node .call { fill: var(--muted); }
@@ -78,5 +83,6 @@
   .work { grid-template-columns: minmax(0, 1fr); }
   .editor { border-right: 0; border-bottom: 1px solid var(--rule); max-height: 60vh; }
   .result { min-height: 60vh; }
+  #graph { flex: none; height: 75vh; height: 75svh; }
   .bar kbd { display: none; }
 }

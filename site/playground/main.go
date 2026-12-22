@@ -15,6 +15,7 @@ import (
 	"go/token"
 	"go/types"
 	"io"
+	"strconv"
 	"strings"
 	"syscall/js"
 
@@ -36,14 +37,15 @@ type request struct {
 }
 
 type response struct {
-	Error  string   `json:"error,omitempty"` // the model did not load
-	Status string   `json:"status"`          // passed, failed, stopped or unsupported
-	Title  string   `json:"title"`
-	Rule   string   `json:"rule"`
-	Steps  []step   `json:"steps"`
-	End    string   `json:"end"`  // what happens after the last state
-	Loop   int      `json:"loop"` // the state it goes back to, from 1; 0 if none
-	Notes  []string `json:"notes"`
+	Error   string   `json:"error,omitempty"` // the model did not load
+	Status  string   `json:"status"`          // passed, failed, stopped or unsupported
+	Title   string   `json:"title"`
+	Rule    string   `json:"rule"`
+	Steps   []step   `json:"steps"`
+	End     string   `json:"end"` // what happens after the last state; the page translates it and fills in {0}, {1}
+	EndArgs []string `json:"endArgs"`
+	Loop    int      `json:"loop"` // the state it goes back to, from 1; 0 if none
+	Notes   []string `json:"notes"`
 
 	Schedule  string `json:"schedule"`
 	Generated int    `json:"generated"`
@@ -55,6 +57,8 @@ type response struct {
 	Nodes     []node `json:"nodes"`
 	Edges     []link `json:"edges"`
 }
+
+func (r *response) end(text string, args ...string) { r.End, r.EndArgs = text, args }
 
 type step struct {
 	Label string     `json:"label"`
@@ -196,12 +200,12 @@ func run(req request) (res *response) {
 	}
 	switch {
 	case found.FailedLabel != "":
-		res.End = found.FailedLabel + " fails."
+		res.end("{0} fails.", found.FailedLabel)
 	case found.Stutter:
-		res.End = "Nothing more happens, ever."
+		res.end("Nothing more happens, ever.")
 	case found.LoopTo > 0:
 		res.Loop = found.LoopTo
-		res.End = fmt.Sprintf("%s goes back to state %d, and this repeats forever.", found.LoopLabel, found.LoopTo)
+		res.end("{0} goes back to state {1}, and this repeats forever.", found.LoopLabel, strconv.Itoa(found.LoopTo))
 	}
 	switch found.Kind {
 	case check.InvariantViolated, check.StepRuleViolated, check.RuntimeError, check.Panicked, check.Deadlock:

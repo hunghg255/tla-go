@@ -1,7 +1,9 @@
 // Command site builds tla-go's website from docs/: a landing page whose
 // counterexample is a real check of examples/lostupdate, and one page per
 // document. Each page is also served as Markdown next to its HTML, and
-// docs/llms.txt at the root, for agents.
+// docs/llms.txt at the root, for agents. The site is in English and, under
+// vi/, in Vietnamese: docs/vi translates the documents and vietnamese.go the
+// rest.
 //
 //	cd site && go run . -root .. -out ../_site
 package main
@@ -21,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	tlago "github.com/hunghg255/tla-go"
@@ -34,7 +37,28 @@ import (
 	"github.com/yuin/goldmark/util"
 )
 
-const repoURL = "https://github.com/hunghg255/tla-go"
+const (
+	repoURL = "https://github.com/hunghg255/tla-go"
+	siteURL = "https://hunghg255.github.io/tla-go/"
+)
+
+// A language of the site: Dir is its folder in the site, Docs its documents
+// in the repository.
+type language struct{ Lang, Dir, Docs string }
+
+var languages = []language{{"en", "", "docs"}, {"vi", "vi/", "docs/vi"}}
+
+// frame is what every page's template needs, for the page at path in l.
+func (l language) frame(path string) map[string]any {
+	other := languages[0]
+	if l == other {
+		other = languages[1]
+	}
+	base := strings.Repeat("../", strings.Count(path, "/"))
+	root := base + strings.Repeat("../", strings.Count(l.Dir, "/"))
+	return map[string]any{"Lang": l.Lang, "Base": base, "Root": root, "Path": path, "Other": root + other.Dir + path,
+		"Source": l.Docs, "Repo": repoURL, "Site": siteURL}
+}
 
 // The documents, in reading order, grouped as the sidebar shows them.
 var groups = []struct {
@@ -50,6 +74,10 @@ type page struct {
 	Slug, Title string
 	Body        template.HTML
 	TOC         []heading
+
+	headings []heading // every heading below the title
+	levels   []int     // of every heading
+	code     []string  // every code block
 }
 
 type heading struct{ ID, Text string }
@@ -72,6 +100,52 @@ func build(root, out string) error {
 	if err := os.RemoveAll(out); err != nil {
 		return err
 	}
+	hero, err := heroTrace(root)
+	if err != nil {
+		return err
+	}
+	english := map[string]*page{}
+	for _, l := range languages {
+		if err := buildLanguage(root, out, l, hero, english); err != nil {
+			return err
+		}
+	}
+	llms, err := os.ReadFile(filepath.Join(root, "docs", "llms.txt"))
+	if err != nil {
+		return err
+	}
+	for name, data := range map[string][]byte{
+		"style.css":   []byte(styleCSS),
+		"site.js":     []byte(siteJS),
+		"favicon.svg": []byte(faviconSVG),
+		".nojekyll":   nil,
+		"llms.txt":    llms,
+	} {
+		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
+			return err
+		}
+	}
+	missing := languages[0].frame("")
+	missing["Base"], missing["Root"], missing["Other"] = "/tla-go/", "/tla-go/", "/tla-go/vi/"
+	if err := writePage(filepath.Join(out, "404.html"), notFoundTmpl, missing); err != nil {
+		return err
+	}
+	return buildPlayground(root, out)
+}
+
+func writePage(file string, t *template.Template, data map[string]any) error {
+	var b bytes.Buffer
+	if err := t.Execute(&b, data); err != nil {
+		return err
+	}
+	return os.WriteFile(file, b.Bytes(), 0o644)
+}
+
+// buildLanguage writes a language's landing page and documents. The first
+// language is English, which fills in english; the others are checked
+// against it.
+func buildLanguage(root, out string, l language, hero *heroData, english map[string]*page) error {
+	out = filepath.Join(out, l.Dir)
 	if err := os.MkdirAll(filepath.Join(out, "docs"), 0o755); err != nil {
 		return err
 	}
@@ -80,13 +154,17 @@ func build(root, out string) error {
 	for _, g := range groups {
 		ng := navGroup{Name: g.Name}
 		for _, slug := range g.Pages {
-			src, err := os.ReadFile(filepath.Join(root, "docs", slug+".md"))
+			name := l.Docs + "/" + slug + ".md"
+			src, err := os.ReadFile(filepath.Join(root, name))
 			if err != nil {
 				return err
 			}
-			p, err := renderDoc(slug, src)
+			p, err := renderDoc(l, slug, src, english[slug])
 			if err != nil {
-				return fmt.Errorf("docs/%s.md: %v", slug, err)
+				return fmt.Errorf("%s: %v", name, err)
+			}
+			if l.Lang == "en" {
+				english[slug] = p
 			}
 			if err := os.WriteFile(filepath.Join(out, "docs", slug+".md"), src, 0o644); err != nil {
 				return err
@@ -97,53 +175,22 @@ func build(root, out string) error {
 		nav = append(nav, ng)
 	}
 	for i, p := range all {
-		var prev, next *page
+		file := "docs/" + p.Slug + ".html"
+		data := l.frame(file)
+		data["Page"], data["Nav"] = p, nav
 		if i > 0 {
-			prev = all[i-1]
+			data["Prev"] = all[i-1]
 		}
 		if i+1 < len(all) {
-			next = all[i+1]
+			data["Next"] = all[i+1]
 		}
-		var b bytes.Buffer
-		err := docTmpl.Execute(&b, map[string]any{"Page": p, "Nav": nav, "Prev": prev, "Next": next, "Repo": repoURL})
-		if err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(out, "docs", p.Slug+".html"), b.Bytes(), 0o644); err != nil {
+		if err := writePage(filepath.Join(out, file), docTmpl, data); err != nil {
 			return err
 		}
 	}
-	hero, err := heroTrace(root)
-	if err != nil {
-		return err
-	}
-	var b bytes.Buffer
-	if err := homeTmpl.Execute(&b, map[string]any{"Hero": hero, "Nav": nav, "Repo": repoURL}); err != nil {
-		return err
-	}
-	files := map[string][]byte{
-		"index.html":  bytes.Clone(b.Bytes()),
-		"style.css":   []byte(styleCSS),
-		"site.js":     []byte(siteJS),
-		"favicon.svg": []byte(faviconSVG),
-		".nojekyll":   nil,
-	}
-	b.Reset()
-	if err := notFoundTmpl.Execute(&b, map[string]any{"Repo": repoURL}); err != nil {
-		return err
-	}
-	files["404.html"] = b.Bytes()
-	llms, err := os.ReadFile(filepath.Join(root, "docs", "llms.txt"))
-	if err != nil {
-		return err
-	}
-	files["llms.txt"] = llms
-	for name, data := range files {
-		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
-			return err
-		}
-	}
-	return buildPlayground(root, out)
+	data := l.frame("index.html")
+	data["Hero"], data["Nav"] = hero, nav
+	return writePage(filepath.Join(out, "index.html"), homeTmpl, data)
 }
 
 // faviconSVG is two states and the step between them, the second one red.
@@ -152,37 +199,69 @@ const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 
 // ---- Markdown ----
 
-var md = goldmark.New(
-	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithParserOptions(parser.WithAutoHeadingID(), parser.WithASTTransformers(util.Prioritized(links{}, 100))),
-	goldmark.WithRendererOptions(ghtml.WithUnsafe(), renderer.WithNodeRenderers(util.Prioritized(codeRenderer{}, 100))),
-)
+func markdown(l language) goldmark.Markdown {
+	return goldmark.New(
+		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID(), parser.WithASTTransformers(util.Prioritized(links{l}, 100))),
+		goldmark.WithRendererOptions(ghtml.WithUnsafe(), renderer.WithNodeRenderers(util.Prioritized(codeRenderer{l.Lang}, 100))),
+	)
+}
 
-func renderDoc(slug string, src []byte) (*page, error) {
+// renderDoc renders a document. A translation has the headings and the code
+// of the English page: its headings get the English anchors, so that links
+// work in both, and a difference is an error, so that it cannot fall behind
+// unseen.
+func renderDoc(l language, slug string, src []byte, english *page) (*page, error) {
+	md := markdown(l)
 	doc := md.Parser().Parse(text.NewReader(src))
 	p := &page{Slug: slug}
 	var title gast.Node
 	err := gast.Walk(doc, func(n gast.Node, entering bool) (gast.WalkStatus, error) {
+		if !entering {
+			return gast.WalkContinue, nil
+		}
+		if cb, ok := n.(*gast.FencedCodeBlock); ok {
+			p.code = append(p.code, blockCode(cb, src))
+			return gast.WalkContinue, nil
+		}
 		h, ok := n.(*gast.Heading)
-		if !ok || !entering {
+		if !ok {
 			return gast.WalkContinue, nil
 		}
 		t := plainText(h, src)
-		switch h.Level {
-		case 1:
-			if p.Title == "" {
-				p.Title = t
-				title = h
-				return gast.WalkSkipChildren, nil
+		p.levels = append(p.levels, h.Level)
+		if h.Level == 1 && p.Title == "" {
+			p.Title = t
+			title = h
+			return gast.WalkSkipChildren, nil
+		}
+		if english != nil {
+			if k := len(p.headings); k < len(english.headings) {
+				h.SetAttributeString("id", []byte(english.headings[k].ID))
 			}
-		case 2:
-			id, _ := h.AttributeString("id")
-			p.TOC = append(p.TOC, heading{ID: string(id.([]byte)), Text: t})
+		}
+		id, _ := h.AttributeString("id")
+		p.headings = append(p.headings, heading{ID: string(id.([]byte)), Text: t})
+		if h.Level == 2 {
+			p.TOC = append(p.TOC, p.headings[len(p.headings)-1])
 		}
 		return gast.WalkContinue, nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	if english != nil {
+		if !slices.Equal(p.levels, english.levels) {
+			return nil, fmt.Errorf("its headings are not those of docs/%s.md: %d and %d", slug, len(p.levels), len(english.levels))
+		}
+		if len(p.code) != len(english.code) {
+			return nil, fmt.Errorf("it has %d code blocks, docs/%s.md has %d", len(p.code), slug, len(english.code))
+		}
+		for i, c := range p.code {
+			if c != english.code[i] {
+				return nil, fmt.Errorf("code block %d differs from the one in docs/%s.md:\n%s", i+1, slug, english.code[i])
+			}
+		}
 	}
 	if title != nil {
 		// the template prints the title; removed after the walk, which
@@ -195,6 +274,15 @@ func renderDoc(slug string, src []byte) (*page, error) {
 	}
 	p.Body = template.HTML(b.String())
 	return p, nil
+}
+
+func blockCode(cb *gast.FencedCodeBlock, src []byte) string {
+	var b strings.Builder
+	for i := 0; i < cb.Lines().Len(); i++ {
+		seg := cb.Lines().At(i)
+		b.Write(seg.Value(src))
+	}
+	return b.String()
 }
 
 func plainText(n gast.Node, src []byte) string {
@@ -213,18 +301,18 @@ func plainText(n gast.Node, src []byte) string {
 
 // links points the documents' links at the site: other documents become
 // their pages, and the repository's files their pages on GitHub.
-type links struct{}
+type links struct{ language }
 
-func (links) Transform(doc *gast.Document, _ text.Reader, _ parser.Context) {
+func (l links) Transform(doc *gast.Document, _ text.Reader, _ parser.Context) {
 	gast.Walk(doc, func(n gast.Node, entering bool) (gast.WalkStatus, error) {
-		if l, ok := n.(*gast.Link); ok && entering {
-			l.Destination = []byte(siteLink(string(l.Destination)))
+		if a, ok := n.(*gast.Link); ok && entering {
+			a.Destination = []byte(l.link(string(a.Destination)))
 		}
 		return gast.WalkContinue, nil
 	})
 }
 
-func siteLink(dest string) string {
+func (l links) link(dest string) string {
 	if strings.Contains(dest, "://") || strings.HasPrefix(dest, "#") || strings.HasPrefix(dest, "mailto:") {
 		return dest
 	}
@@ -235,11 +323,10 @@ func siteLink(dest string) string {
 	if !strings.Contains(target, "/") && strings.HasSuffix(target, ".md") {
 		return strings.TrimSuffix(target, ".md") + ".html" + frag
 	}
-	if target == "llms.txt" {
-		return "../llms.txt"
+	p := path.Clean(path.Join(l.Docs, target)) // from the repository's root
+	if p == "docs/llms.txt" {
+		return l.frame("docs/")["Root"].(string) + "llms.txt"
 	}
-	// a file of the repository, relative to docs/
-	p := path.Clean(path.Join("docs", target))
 	kind := "blob"
 	if path.Ext(p) == "" {
 		kind = "tree"
@@ -249,26 +336,24 @@ func siteLink(dest string) string {
 
 // codeRenderer writes fenced code: Go highlighted with go/scanner, and
 // tla-go's output with its verdict lines marked.
-type codeRenderer struct{}
+type codeRenderer struct{ lang string }
 
-func (codeRenderer) RegisterFuncs(r renderer.NodeRendererFuncRegisterer) {
+func (c codeRenderer) RegisterFuncs(r renderer.NodeRendererFuncRegisterer) {
 	r.Register(gast.KindFencedCodeBlock, func(w util.BufWriter, src []byte, n gast.Node, entering bool) (gast.WalkStatus, error) {
 		if !entering {
 			return gast.WalkContinue, nil
 		}
 		cb := n.(*gast.FencedCodeBlock)
-		var code bytes.Buffer
-		for i := 0; i < cb.Lines().Len(); i++ {
-			seg := cb.Lines().At(i)
-			code.Write(seg.Value(src))
+		block, err := codeBlock(c.lang, string(cb.Language(src)), blockCode(cb, src))
+		if err != nil {
+			return gast.WalkStop, err
 		}
-		lang := string(cb.Language(src))
-		w.WriteString(codeBlock(lang, code.String()))
+		w.WriteString(block)
 		return gast.WalkSkipChildren, nil
 	})
 }
 
-func codeBlock(lang, code string) string {
+func codeBlock(siteLang, lang, code string) (string, error) {
 	var body string
 	switch lang {
 	case "go":
@@ -280,14 +365,26 @@ func codeBlock(lang, code string) string {
 	default:
 		body = html.EscapeString(code)
 	}
-	copyBtn := ""
+	button := ""
 	if lang == "bash" || lang == "sh" {
-		copyBtn = `<button class="copy" type="button" aria-label="Copy the command">Copy</button>`
+		label, err := tr(siteLang, "Copy the command")
+		if err != nil {
+			return "", err
+		}
+		text, err := tr(siteLang, "Copy")
+		if err != nil {
+			return "", err
+		}
+		button = fmt.Sprintf(`<button class="copy" type="button" aria-label="%s">%s</button>`, label, text)
 	}
 	if lang == "go" && isModel(code) {
-		copyBtn = fmt.Sprintf(`<a class="copy" href="../playground.html#code=%s">Open in the playground</a>`, shareCode(code))
+		text, err := tr(siteLang, "Open in the playground")
+		if err != nil {
+			return "", err
+		}
+		button = fmt.Sprintf(`<a class="copy" href="../playground.html#code=%s">%s</a>`, shareCode(code), text)
 	}
-	return fmt.Sprintf(`<div class="code lang-%s">%s<pre><code>%s</code></pre></div>`, html.EscapeString(lang), copyBtn, body)
+	return fmt.Sprintf(`<div class="code lang-%s">%s<pre><code>%s</code></pre></div>`, html.EscapeString(lang), button, body), nil
 }
 
 func highlightGo(code string) string {

@@ -111,6 +111,7 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] A playground that runs the checker in the browser (WebAssembly), with
       the trace, the state graph and the TLA+ translation, as tla-ts has.
       The replay needs the Go compiler, so it runs only on your computer.
+- [x] The website and the documents in English and Vietnamese (`docs/vi`).
 - [x] The interpreter is fuzzed against the Go compiler.
 - [x] CI: `go vet`, `gofmt`, tests, and TLC agreement on every model
 - [ ] Prove TLA+ modules with TLAPM (`tla-go tlapm Module.tla`; tla-py and
@@ -123,9 +124,8 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [ ] A statechart of the checked states (tla-ts's `statechart.ts`
       skill): `--dump-graph` to DOT or Mermaid.
 - [ ] Releases: tagged versions, a CHANGELOG, a Docker image, a LICENSE
-      (to be chosen by the owner), a docs site, a catalogue of bugs found
+      (to be chosen by the owner), a catalogue of bugs found
       in real Go packages (tla-py's `bugs/`).
 
-Out of scope: a browser playground (tla-ts runs in the browser), and
-TLA+-level features of tla-ts that re-implement TLC (tla-go uses TLC
-itself).
+Out of scope: TLA+-level features of tla-ts that re-implement TLC (tla-go
+uses TLC itself).

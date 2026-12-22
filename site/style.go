@@ -185,7 +185,8 @@ a.copy { text-decoration: none; }
   .article { padding-top: 1.2rem; }
   .steps ol, .facts dl, .groups { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
   .top nav { gap: 1rem; }
-  .top nav a[href$="llms.txt"] { display: none; }
+  .top nav a[href$="llms.txt"], .language span { display: none; }
+  .language::after { content: attr(data-short); }
   .mark { white-space: nowrap; }
   .mark-dot { flex: none; }
 }

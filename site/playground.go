@@ -15,12 +15,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 //go:embed playground/page.js
 var playgroundJS []byte
+
+//go:embed playground/main.go
+var checkerGo []byte
 
 //go:embed playground/worker.js
 var workerJS []byte
@@ -69,9 +73,16 @@ func buildPlayground(root, out string) error {
 	if err != nil {
 		return err
 	}
-	var page bytes.Buffer
-	if err := playTmpl.Execute(&page, map[string]any{"Repo": repoURL, "Examples": list, "ExamplesJSON": template.JS(data)}); err != nil {
-		return err
+	for _, l := range languages {
+		words, err := scriptWords(l.Lang)
+		if err != nil {
+			return err
+		}
+		page := l.frame("playground.html")
+		page["Examples"], page["ExamplesJSON"], page["Words"] = list, template.JS(data), template.JS(words)
+		if err := writePage(filepath.Join(out, l.Dir, "playground.html"), playTmpl, page); err != nil {
+			return err
+		}
 	}
 	wasm, err := buildWasm()
 	if err != nil {
@@ -93,19 +104,39 @@ func buildPlayground(root, out string) error {
 		}
 	}
 	for name, data := range map[string][]byte{
-		"playground.html": page.Bytes(),
-		"playground.js":   playgroundJS,
-		"playground.css":  playgroundCSS,
-		"worker.js":       workerJS,
-		"wasm_exec.js":    support,
-		"tla-go.wasm.gz":  wasm,
-		"std.zip":         std,
+		"playground.js":  playgroundJS,
+		"playground.css": playgroundCSS,
+		"worker.js":      workerJS,
+		"wasm_exec.js":   support,
+		"tla-go.wasm.gz": wasm,
+		"std.zip":        std,
 	} {
 		if err := os.WriteFile(filepath.Join(out, name), data, 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// scriptText is text the playground shows from its scripts: T("...") in
+// page.js, end("...") in the checker's main.go.
+var scriptText = regexp.MustCompile(`\b(?:T|end)\(("(?:[^"\\]|\\.)*")`)
+
+// scriptWords is the scripts' text in a language, as JSON.
+func scriptWords(lang string) ([]byte, error) {
+	words := map[string]string{}
+	for _, src := range [][]byte{playgroundJS, checkerGo} {
+		for _, m := range scriptText.FindAllSubmatch(src, -1) {
+			s, err := strconv.Unquote(string(m[1]))
+			if err != nil {
+				return nil, err
+			}
+			if words[s], err = tr(lang, s); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return json.Marshal(words)
 }
 
 // withoutVerdict drops the lines the test suite reads.

@@ -1,6 +1,11 @@
 const $ = (id) => document.getElementById(id);
 const source = $("source"), paint = $("paint"), gutter = $("gutter"), statusLine = $("status"), runButton = $("run");
-const examples = JSON.parse($("examples").textContent);
+const examples = JSON.parse($("examples").textContent), words = JSON.parse($("words").textContent);
+const home = document.currentScript.src; // the site's files are next to this one, the page may be in vi/
+// T is the page's text in its language, with {0}, {1} filled in.
+const T = (text, ...args) => (words[text] || text).replace(/\{(\d)\}/g, (_, i) => args[i]);
+const number = (n) => n.toLocaleString(document.documentElement.lang);
+const states = (n) => n === 1 ? T("1 state") : T("{0} states", number(n));
 let fileName = "model.go";
 
 function el(tag, attrs, ...children) {
@@ -81,20 +86,20 @@ let worker, ready = false, running = 0, count = 0, timer = 0, wanted = false;
 
 function boot() {
   ready = false;
-  worker = new Worker("worker.js");
+  worker = new Worker(new URL("worker.js", home));
   worker.onmessage = (e) => {
     if (e.data.failed) {
-      say("The checker did not load: " + e.data.failed, "bad");
+      say(T("The checker did not load: {0}", e.data.failed), "bad");
       runButton.disabled = true;
     } else if (e.data.ready) {
       ready = true;
-      if (wanted) { wanted = false; check(); } else if (!running) say("Ready. Check the model with Ctrl Enter.");
+      if (wanted) { wanted = false; check(); } else if (!running) say(T("Ready. Check the model with Ctrl Enter."));
     } else if (e.data.id === running) {
       finish();
       show(e.data.result);
     }
   };
-  worker.onerror = (e) => { finish(); say("The checker stopped: " + (e.message || "it could not be loaded") + ".", "bad"); };
+  worker.onerror = (e) => { finish(); say(T("The checker stopped: {0}.", e.message || T("it could not be loaded")), "bad"); };
 }
 
 function say(text, kind) {
@@ -105,19 +110,19 @@ function say(text, kind) {
 function finish() {
   running = 0;
   clearInterval(timer);
-  runButton.innerHTML = "Check <kbd>Ctrl Enter</kbd>";
+  runButton.replaceChildren(T("Check") + " ", el("kbd", {}, "Ctrl Enter"));
   runButton.classList.add("primary");
 }
 
 function check() {
-  if (!ready) { wanted = true; say("Loading the checker…"); return; }
+  if (!ready) { wanted = true; say(T("Loading the checker…")); return; }
   if (running) return;
   running = ++count;
   clear();
   const began = Date.now();
-  say("Checking…");
-  timer = setInterval(() => say(`Checking… ${Math.round((Date.now() - began) / 1000)} s`), 1000);
-  runButton.textContent = "Stop";
+  say(T("Checking…"));
+  timer = setInterval(() => say(T("Checking… {0} s", Math.round((Date.now() - began) / 1000))), 1000);
+  runButton.textContent = T("Stop");
   runButton.classList.remove("primary");
   worker.postMessage({ id: running, request: {
     Name: fileName, Source: source.value,
@@ -129,7 +134,7 @@ function check() {
 function stop() {
   worker.terminate();
   finish();
-  say("Stopped.");
+  say(T("Stopped."));
   boot();
 }
 
@@ -142,32 +147,31 @@ document.addEventListener("keydown", (e) => {
 
 const panels = ["trace", "graph", "tla", "output"];
 
-function clear() { for (const p of panels) $(p).replaceChildren(); }
+function clear() { view = null; for (const p of panels) $(p).replaceChildren(); }
 
 function hint(text) { return el("p", { class: "hint" }, text); }
 
 function show(r) {
   if (r.error) {
-    say("The model does not load.", "bad");
+    say(T("The model does not load."), "bad");
     $("trace").append(el("pre", {}, r.error));
     const line = r.error.match(/\.go:(\d+)/);
     if (line) mark([+line[1]], true);
-    for (const p of panels.slice(1)) $(p).append(hint("Fix the model first."));
+    for (const p of panels.slice(1)) $(p).append(hint(T("Fix the model first.")));
     return;
   }
-  const states = `${r.distinct.toLocaleString("en")} state${r.distinct === 1 ? "" : "s"}`;
-  if (r.status === "passed") say(`No error in ${states}.`, "ok");
+  if (r.status === "passed") say(T("No error in {0}.", states(r.distinct)), "ok");
   else if (r.status === "failed") say(r.title, "bad");
-  else if (r.status === "unsupported") say("tla-go can't run this model: " + r.title, "warn");
+  else if (r.status === "unsupported") say(T("tla-go can't run this model: {0}", r.title), "warn");
   else say(r.title, "warn");
   if (r.status === "unsupported") {
     const line = r.title.match(/\.go:(\d+)/);
     if (line) mark([+line[1]], true);
   }
-  trace(r, states);
+  trace(r);
   graph(r);
   if (r.tla) $("tla").append(el("pre", {}, r.tla));
-  else $("tla").append(hint(`This model has no TLA+ translation: ${r.tlaError || "unknown"}. The check above does not need one.`));
+  else $("tla").append(hint(T("This model has no TLA+ translation: {0}. The check above does not need one.", r.tlaError || T("unknown"))));
   $("output").append(el("pre", {}, r.output));
 }
 
@@ -180,11 +184,11 @@ function select(i, r) {
   document.querySelectorAll("#graph .node").forEach((n) => n.classList.toggle("on", +n.dataset.i === s.node && s.node >= 0));
 }
 
-function trace(r, states) {
+function trace(r) {
   const box = $("trace");
   steps = [];
   if (!r.steps?.length) {
-    if (r.status === "passed") box.append(hint(`Every rule holds in all ${states}, at most ${r.depth - 1} steps from the start.`));
+    if (r.status === "passed") box.append(hint(T("Every rule holds in all {0}, at most {1} steps from the start.", states(r.distinct), r.depth - 1)));
     for (const n of r.notes || []) box.append(hint(n));
     return;
   }
@@ -193,7 +197,7 @@ function trace(r, states) {
     const vars = el("dl", {}, ...(s.vars || []).map((v) =>
       el("div", v.changed ? { class: "changed" } : {}, el("dt", {}, v.name), el("dd", {}, v.value))));
     const button = el("button", { type: "button", "aria-pressed": "false" },
-      el("span", { class: "n" }, `State ${i + 1}`), " ", i ? s.label : "The start");
+      el("span", { class: "n" }, T("State {0}", i + 1)), " ", i ? s.label : T("The start"));
     button.addEventListener("click", () => select(i, r));
     steps.push(button);
     const last = i === r.steps.length - 1 && !r.end;
@@ -201,15 +205,15 @@ function trace(r, states) {
       ...(s.calls || []).map((c) => el("p", { class: "task" }, c))));
   });
   box.append(list);
-  if (r.end) box.append(el("p", { class: "end" }, r.end));
+  if (r.end) box.append(el("p", { class: "end" }, T(r.end, ...(r.endArgs || []))));
   if (r.schedule) {
     const command = `tla-go ${fileName} --replay '${r.schedule.replace(/'/g, `'\\''`)}'`;
-    const copy = el("button", { type: "button" }, "Copy");
+    const copy = el("button", { type: "button" }, T("Copy"));
     copy.addEventListener("click", () => navigator.clipboard.writeText(command).then(() => {
-      copy.textContent = "Copied";
-      setTimeout(() => { copy.textContent = "Copy"; }, 1600);
+      copy.textContent = T("Copied");
+      setTimeout(() => { copy.textContent = T("Copy"); }, 1600);
     }));
-    box.append(el("div", { class: "replay" }, el("p", {}, "The browser has no Go compiler. To run this trace on the compiled code:"),
+    box.append(el("div", { class: "replay" }, el("p", {}, T("The browser has no Go compiler. To run this trace on the compiled code:")),
       el("div", { class: "command" }, el("code", {}, command), copy)));
   }
   for (const n of r.notes || []) box.append(hint(n));
@@ -228,14 +232,14 @@ function svg(tag, attrs, ...children) {
 function graph(r) {
   const box = $("graph");
   if (!r.nodes) {
-    box.append(hint(r.distinct ? `${r.distinct.toLocaleString("en")} states are too many to draw; the limit is 80.` : "There is no state to draw."));
+    box.append(hint(r.distinct ? T("{0} are too many to draw; the limit is 80.", states(r.distinct)) : T("There is no state to draw.")));
     return;
   }
   const W = 210, LINE = 16, GAP_X = 34, GAP_Y = 64, cut = (s, n) => s.length > n ? s.slice(0, n - 1) + "…" : s;
   const nodes = r.nodes.map((n) => {
     const all = n.text.trimEnd().split("\n").map((l) => l.trim());
     const lines = all.slice(0, 7).map((l) => cut(l, 27));
-    if (all.length > 7) lines[6] = `and ${all.length - 6} more`;
+    if (all.length > 7) lines[6] = T("and {0} more", all.length - 6);
     return { ...n, lines, h: lines.length * LINE + 14, from: [] };
   });
   const edges = (r.edges || []).filter((e) => e.from !== e.to);
@@ -253,7 +257,7 @@ function graph(r) {
   }
   const width = wide + 130, height = y - GAP_Y + 34; // room for the lines that go back, on the right
   const picture = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img",
-    "aria-label": `${nodes.length} states and ${edges.length} steps between them` });
+    "aria-label": T("{0} states and {1} steps between them", nodes.length, edges.length) });
   picture.append(svg("defs", {}, ...["", "-bad"].map((k) =>
     svg("marker", { id: "tip" + k, viewBox: "0 0 8 8", refX: 7, refY: 4, markerWidth: 7, markerHeight: 7, orient: "auto" },
       svg("path", { d: "M0 0 8 4 0 8z", class: "tip" + k })))));
@@ -282,7 +286,7 @@ function graph(r) {
       d = `M${x1} ${y1}C${x} ${y1} ${x} ${y2} ${x2} ${y2}`;
       lx = x - 8; ly = (y1 + y2) / 2 + 9; anchor = "start";
     }
-    const bad = onPath.has(key), what = e.labels.length > 1 ? `${e.labels[0]} and ${e.labels.length - 1} more` : e.labels[0];
+    const bad = onPath.has(key), what = e.labels.length > 1 ? T("{0} and {1} more", e.labels[0], e.labels.length - 1) : e.labels[0];
     const g = svg("g", { class: bad ? "edge bad" : "edge" }, svg("path", { d, "marker-end": `url(#tip${bad ? "-bad" : ""})` }),
       svg("title", {}, e.labels.join("\n")));
     if (drawn.size <= 24 || bad) g.append(svg("text", { x: lx, y: ly - 5, "text-anchor": anchor }, cut(what.replace(/ \[task (\d+)\]/, " #$1"), anchor === "start" ? 13 : 30)));
@@ -295,8 +299,70 @@ function graph(r) {
     n.lines.forEach((l, k) => g.append(svg("text", { x: 10, y: 19 + k * LINE, class: l.startsWith("(") ? "call" : "" }, l)));
     picture.append(g);
   });
-  box.append(picture);
+  const step = (by) => () => zoom(view.scale * by, box.clientWidth / 2, box.clientHeight / 2);
+  const button = (label, text, act) => {
+    const b = el("button", { type: "button", "aria-label": label, title: label }, text);
+    b.addEventListener("click", act);
+    return b;
+  };
+  view = { picture, width, height, scale: 1, start: nodes[0] };
+  box.append(el("div", { class: "zoom" }, button(T("Zoom out"), "−", step(1 / 1.3)), button(T("Zoom in"), "+", step(1.3)),
+    button(T("Fit"), T("Fit"), () => zoom(box.clientWidth / width, 0, 0))), picture);
+  center();
 }
+
+// ---- zooming the graph: two fingers, a trackpad's pinch, or the buttons ----
+
+let view = null;
+
+// zoom scales the graph and keeps what is at (x, y) of the panel there.
+function zoom(scale, x, y) {
+  const box = $("graph"), old = view.scale;
+  view.scale = Math.min(3, Math.max(0.15, scale));
+  const bar = box.querySelector(".zoom").offsetHeight; // above the graph, and not scaled
+  const by = view.scale / old, left = (box.scrollLeft + x) * by - x, top = (box.scrollTop + y - bar) * by + bar - y;
+  view.picture.setAttribute("width", view.width * view.scale);
+  view.picture.setAttribute("height", view.height * view.scale);
+  box.scrollTo(left, top);
+}
+
+// center shows the first state; the panel has no size until its tab is open.
+function center() {
+  const box = $("graph");
+  if (!view?.start || !box.clientWidth) return;
+  box.scrollTo((view.start.x + 105) * view.scale - box.clientWidth / 2, 0);
+  view.start = null;
+}
+
+let pinch = null;
+
+function fingers(e) {
+  const [a, b] = e.touches, r = $("graph").getBoundingClientRect();
+  return { apart: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+    x: (a.clientX + b.clientX) / 2 - r.left, y: (a.clientY + b.clientY) / 2 - r.top };
+}
+
+$("graph").addEventListener("touchstart", (e) => {
+  pinch = view && e.touches.length === 2 ? { ...fingers(e), scale: view.scale } : null;
+  if (pinch) e.preventDefault(); // or the browser zooms the page
+}, { passive: false });
+$("graph").addEventListener("touchmove", (e) => {
+  if (!pinch || e.touches.length !== 2) return;
+  e.preventDefault();
+  const now = fingers(e), box = $("graph");
+  box.scrollLeft += pinch.x - now.x; // the graph follows the fingers
+  box.scrollTop += pinch.y - now.y;
+  zoom(pinch.scale * now.apart / pinch.apart, now.x, now.y);
+  pinch.x = now.x;
+  pinch.y = now.y;
+}, { passive: false });
+for (const end of ["touchend", "touchcancel"]) $("graph").addEventListener(end, () => { pinch = null; });
+$("graph").addEventListener("wheel", (e) => {
+  if (!view || !e.ctrlKey) return; // browsers send a trackpad's pinch as ctrl and wheel
+  e.preventDefault();
+  const r = $("graph").getBoundingClientRect();
+  zoom(view.scale * Math.exp(-e.deltaY / 200), e.clientX - r.left, e.clientY - r.top);
+}, { passive: false });
 
 // ---- tabs, examples and links ----
 
@@ -308,6 +374,7 @@ function open(tab) {
     t.tabIndex = on ? 0 : -1;
     $(t.getAttribute("aria-controls")).hidden = !on;
   }
+  center();
 }
 tabs.forEach((t, i) => {
   t.addEventListener("click", () => open(t));
@@ -329,18 +396,33 @@ async function shared(text) {
   return new TextDecoder().decode(await through(new DecompressionStream("deflate-raw"), raw));
 }
 
-$("share").addEventListener("click", async () => {
+// address is the part of a link that carries the model.
+async function address() {
+  const example = examples.find((x) => x.source === source.value);
+  if (example) return "#example=" + example.file;
   const data = await through(new CompressionStream("deflate-raw"), new TextEncoder().encode(source.value));
   let text = "";
   for (const b of data) text += String.fromCharCode(b);
-  history.replaceState(null, "", "#code=" + btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""));
+  return "#code=" + btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+// The other language opens with the same model.
+document.querySelector(".language").addEventListener("click", async (e) => {
+  if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  const page = e.currentTarget.href;
+  location.href = page + await address();
+});
+
+$("share").addEventListener("click", async () => {
+  history.replaceState(null, "", await address());
   try {
     await navigator.clipboard.writeText(location.href);
-    $("share").textContent = "Link copied";
+    $("share").textContent = T("Link copied");
   } catch {
-    $("share").textContent = "Link in the address bar";
+    $("share").textContent = T("Link in the address bar");
   }
-  setTimeout(() => { $("share").textContent = "Copy link"; }, 1800);
+  setTimeout(() => { $("share").textContent = T("Copy link"); }, 1800);
 });
 
 function pick(file) {
@@ -365,7 +447,7 @@ async function fromAddress() {
       return;
     } catch {
       pick();
-      say("The link's model could not be read; this is an example.", "warn");
+      say(T("The link's model could not be read; this is an example."), "warn");
       return;
     }
   }

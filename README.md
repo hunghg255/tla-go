@@ -81,7 +81,7 @@ Replayed on the compiled Go code: it reaches the same states.
 ## Documentation
 
 The documentation is also a website: https://hunghg255.github.io/tla-go/
-
+(tiếng Việt: https://hunghg255.github.io/tla-go/vi/, [docs/vi](docs/vi/quickstart.md))
 
 - [Quickstart](docs/quickstart.md)
 - [Writing models](docs/models.md): state, actions, rules, values, directives
