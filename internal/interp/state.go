@@ -27,6 +27,7 @@ type Task struct {
 	Frames  []*Frame
 	Defers  []*Deferred
 	Waiting *MutexObj // the mutex this task is blocked on, if any
+	On      Value     // the lock or wait group of the call it is blocked in; Go evaluates it once
 	Line    int       // where it is paused, for the trace
 	Until   time.Time // in time.Sleep: it goes on once the clock reaches this
 	Op      *ChanOp   // the channel statement it is blocked in, if any
@@ -278,12 +279,15 @@ func (e *encoder) value(v Value) {
 		}
 		e.str(v.Msg)
 		e.value(v.Wrap)
-	case *RWMutexObj:
-		e.byte('r')
-		if v == nil {
+	case SyncPtr:
+		e.byte('y')
+		if v.Obj == nil {
 			e.byte('0')
 			return
 		}
+		e.value(v.Obj)
+	case *RWMutexObj:
+		e.byte('r')
 		if e.seen(v) {
 			return
 		}
@@ -295,6 +299,7 @@ func (e *encoder) value(v Value) {
 			e.int(int64(id))
 		}
 		e.int(int64(v.Writer))
+		e.bool(v.Torn)
 	case *WaitGroupObj:
 		e.byte('g')
 		if v == nil {
@@ -309,12 +314,9 @@ func (e *encoder) value(v Value) {
 		for _, id := range v.Waiters {
 			e.int(int64(id))
 		}
+		e.bool(v.Torn)
 	case *MutexObj:
 		e.byte('x')
-		if v == nil {
-			e.byte('0')
-			return
-		}
 		if e.seen(v) {
 			return
 		}
@@ -433,6 +435,10 @@ func (e *encoder) task(t *Task) {
 		for _, a := range d.Args {
 			e.value(a)
 		}
+	}
+	if t.On != nil {
+		e.byte('n')
+		e.value(t.On)
 	}
 	if t.Waiting != nil {
 		e.byte('w')
@@ -575,14 +581,16 @@ func (c *cloner) value(v Value) Value {
 		c.memo[v] = out
 		out.Wrap = c.value(v.Wrap)
 		return out
-	case *RWMutexObj:
-		if v == nil {
+	case SyncPtr:
+		if v.Obj == nil {
 			return v
 		}
+		return SyncPtr{Obj: c.value(v.Obj)}
+	case *RWMutexObj:
 		if done, ok := c.memo[v]; ok {
 			return done.(*RWMutexObj)
 		}
-		out := &RWMutexObj{Readers: v.Readers, Wait: v.Wait, RQ: append([]int(nil), v.RQ...), Writer: v.Writer}
+		out := &RWMutexObj{Readers: v.Readers, Wait: v.Wait, RQ: append([]int(nil), v.RQ...), Writer: v.Writer, Torn: v.Torn}
 		c.memo[v] = out
 		out.W = c.value(v.W).(*MutexObj)
 		return out
@@ -593,13 +601,10 @@ func (c *cloner) value(v Value) Value {
 		if done, ok := c.memo[v]; ok {
 			return done.(*WaitGroupObj)
 		}
-		out := &WaitGroupObj{Count: v.Count, Waiters: append([]int(nil), v.Waiters...)}
+		out := &WaitGroupObj{Count: v.Count, Waiters: append([]int(nil), v.Waiters...), Torn: v.Torn}
 		c.memo[v] = out
 		return out
 	case *MutexObj:
-		if v == nil {
-			return v
-		}
 		if done, ok := c.memo[v]; ok {
 			return done.(*MutexObj)
 		}
@@ -679,6 +684,9 @@ func (c *cloner) values(vs []Value) []Value {
 func (c *cloner) task(t *Task) *Task {
 	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line, Until: t.Until,
 		Go: t.Go, Fresh: t.Fresh, Name: t.Name, Fair: t.Fair, GoAt: t.GoAt}
+	if t.On != nil {
+		out.On = c.value(t.On)
+	}
 	if t.WG != nil {
 		out.WG = c.value(t.WG).(*WaitGroupObj)
 	}

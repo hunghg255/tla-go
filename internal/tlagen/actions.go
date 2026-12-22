@@ -316,12 +316,15 @@ func (g *gen) mutexCall(call *ast.CallExpr) (int, string, bool) {
 	if s == nil || s.Kind() != types.MethodVal {
 		return 0, "", false
 	}
-	recv := s.Recv()
+	recv := s.Obj().Type().(*types.Signature).Recv().Type()
 	if p, ok := recv.(*types.Pointer); ok {
 		recv = p.Elem()
 	}
 	if !model.IsMutex(recv) {
 		return 0, "", false
+	}
+	if len(s.Index()) > 1 {
+		g.fail(call, "a mutex that is not a package variable")
 	}
 	id, ok := ast.Unparen(sel.X).(*ast.Ident)
 	if !ok {

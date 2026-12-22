@@ -636,7 +636,9 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			}
 			tlaFmt(b, k)
 			b.WriteString(": ")
-			tlaFmt(b, v.MapIndex(k))
+			e := reflect.New(v.Type().Elem()).Elem() // addressable, to read locks and unexported fields
+			e.Set(v.MapIndex(k))
+			tlaFmt(b, e)
 		}
 		b.WriteString("}")
 	case reflect.Struct:

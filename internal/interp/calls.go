@@ -79,31 +79,8 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 		if p, ok := recvType.(*types.Pointer); ok {
 			recvType = p.Elem()
 		}
-		if isWaitGroup(recvType) {
-			return in.waitGroupCall(call, f.X, method.Name(), sc)
-		}
-		if isRWMutex(recvType) {
-			return in.rwMutexCall(call, f.X, method.Name(), sc)
-		}
-		if model.IsMutex(recvType) {
-			mu, ok := in.eval(f.X, sc).(*MutexObj)
-			if ok && mu == nil {
-				in.runtimeErr(call, "invalid memory address or nil pointer dereference")
-			}
-			if !ok {
-				if p, isPtr := in.eval(f.X, sc).(PtrVal); isPtr && p.Target == nil {
-					in.runtimeErr(call, "invalid memory address or nil pointer dereference")
-				}
-				in.unsupported(call, "this mutex")
-			}
-			switch method.Name() {
-			case "Lock":
-				return &callable{kind: callMutexLock, recv: mu}
-			case "Unlock":
-				return &callable{kind: callMutexUnlock, recv: mu}
-			case "TryLock":
-				return &callable{kind: callMutexTryLock, recv: mu}
-			}
+		if name := syncMethod(sel); name != "" {
+			return in.syncCall(call, name, method.Name(), in.syncObj(call, f, sel, sc))
 		}
 		decl := in.m.Funcs[method]
 		if decl == nil && isTimerPtr(sel.Recv()) {
@@ -239,9 +216,11 @@ func (in *Interp) freeVars(lit *ast.FuncLit) []string {
 // args evaluates a call's arguments, spreading f(g()) where g has several results.
 func (in *Interp) args(call *ast.CallExpr, sc *Scope) []Value {
 	if len(call.Args) == 1 {
-		if t, ok := in.evalMulti(call.Args[0], sc).(Tuple); ok {
+		v := in.evalMulti(call.Args[0], sc)
+		if t, ok := v.(Tuple); ok {
 			return t
 		}
+		return []Value{copyValue(v)}
 	}
 	out := make([]Value, len(call.Args))
 	for i, a := range call.Args {
@@ -410,7 +389,7 @@ func (in *Interp) CallRule(decl *ast.FuncDecl, s, old *State) (v Value, err erro
 		in.old, in.oldClock = old.Globals, old.Clock
 	}
 	defer func() { in.old = nil }()
-	in.steps = 0
+	in.steps, in.once = 0, nil
 	return in.callUser(decl, decl, nil, nil), nil
 }
 
@@ -637,7 +616,11 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		in.unsupported(call, "make of %s", t)
 	case "new":
 		t := in.m.Info.Types[call.Args[0]].Type
-		if sv, ok := in.Zero(t, call).(*StructVal); ok {
+		z := in.Zero(t, call)
+		if isSyncObj(z) {
+			return SyncPtr{Obj: z}
+		}
+		if sv, ok := z.(*StructVal); ok {
 			return PtrVal{Target: sv}
 		}
 		in.unsupported(call, "new(%s): pointers to values other than structs", t)

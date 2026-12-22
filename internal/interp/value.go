@@ -20,7 +20,9 @@ import (
 //	*StructVal                     a struct (a value type)
 //	PtrVal                         a pointer to a struct
 //	*ErrorObj                      an error made by errors.New or fmt.Errorf
-//	*MutexObj                      a sync.Mutex
+//	*MutexObj, *RWMutexObj,
+//	*WaitGroupObj                  a sync.Mutex, RWMutex or WaitGroup
+//	SyncPtr                        a pointer to one of those
 //	Tuple                          several results of one call
 //	*FuncVal                       a non-nil function value (nil is Nil)
 type Value any
@@ -278,21 +280,11 @@ func equalValues(a, b Value) bool {
 			return av == bv
 		}
 		return isNilValue(b) && av == nil
-	case *MutexObj:
-		if bv, ok := b.(*MutexObj); ok {
-			return av == bv
+	case SyncPtr:
+		if bv, ok := b.(SyncPtr); ok {
+			return av.Obj == bv.Obj
 		}
-		return isNilValue(b) && av == nil
-	case *WaitGroupObj:
-		if bv, ok := b.(*WaitGroupObj); ok {
-			return av == bv
-		}
-		return isNilValue(b) && av == nil
-	case *RWMutexObj:
-		if bv, ok := b.(*RWMutexObj); ok {
-			return av == bv
-		}
-		return isNilValue(b) && av == nil
+		return isNilValue(b) && av.Obj == nil
 	case TimerVal:
 		if bv, ok := b.(TimerVal); ok {
 			return av.Ch == bv.Ch
@@ -321,12 +313,8 @@ func isNilValue(v Value) bool {
 		return v == nil
 	case *ChanObj:
 		return v == nil
-	case *MutexObj:
-		return v == nil
-	case *WaitGroupObj:
-		return v == nil
-	case *RWMutexObj:
-		return v == nil
+	case SyncPtr:
+		return v.Obj == nil
 	case TimerVal:
 		return v.Ch == nil
 	}
@@ -350,6 +338,8 @@ func copyValue(v Value) Value {
 			out.Elems[i] = copyValue(f)
 		}
 		return out
+	case *MutexObj, *RWMutexObj, *WaitGroupObj:
+		return copySync(v)
 	}
 	return v
 }
@@ -446,23 +436,18 @@ func format(b *strings.Builder, v Value) {
 		b.WriteString("error(")
 		b.WriteString(strconv.Quote(errorMessage(v)))
 		b.WriteString(")")
-	case *WaitGroupObj:
-		if v == nil {
+	case SyncPtr:
+		if v.Obj == nil {
 			b.WriteString("nil")
 			return
 		}
+		b.WriteString("&")
+		format(b, v.Obj)
+	case *WaitGroupObj:
 		b.WriteString(formatWaitGroup(v))
 	case *RWMutexObj:
-		if v == nil {
-			b.WriteString("nil")
-			return
-		}
 		b.WriteString(formatRWMutex(v))
 	case *MutexObj:
-		if v == nil {
-			b.WriteString("nil")
-			return
-		}
 		if v.Held {
 			b.WriteString("locked")
 		} else {

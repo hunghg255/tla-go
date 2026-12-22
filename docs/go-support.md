@@ -61,7 +61,14 @@ Semantics to know:
 `sync.RWMutex` runs too, with Go's writer preference
 ([Concurrency](concurrency.md#syncrwmutex)).
 
-Not supported yet: `sync.Cond`, an embedded `sync.Mutex` or `sync.RWMutex`,
+Locks and wait groups work as variables, struct fields, embedded fields
+and through pointers.
+
+The Go spec leaves one order open: in `n += f()` or `n + f()`, where `f`
+changes `n`, tla-go reads `n` first, and the Go compiler usually calls `f`
+first. Write `d := f(); n += d` to fix the order.
+
+Not supported yet: `sync.Cond`,
 `context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set

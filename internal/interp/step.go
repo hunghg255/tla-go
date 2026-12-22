@@ -17,6 +17,12 @@ import (
 
 // Domain lists the values tried for a parameter or a //tla:any variable.
 func (in *Interp) Domain(t types.Type, at ast.Node) []Value {
+	if syncName(t) != "" {
+		return []Value{in.Zero(t, at)} // an argument's lock starts unlocked
+	}
+	if isSyncPtr(t) {
+		return []Value{SyncPtr{}, SyncPtr{Obj: in.Zero(t.(*types.Pointer).Elem(), at)}}
+	}
 	if named, ok := t.(*types.Named); ok {
 		if consts := in.m.Consts[named]; len(consts) > 0 {
 			out := make([]Value, len(consts))
@@ -298,7 +304,7 @@ func (in *Interp) start(s *State, action int, args []Value) (step *Step, err err
 	in.globals = next.Globals
 	in.cur = next
 	in.old = nil
-	in.steps = 0
+	in.steps, in.once = 0, nil
 	in.clock = s.Clock
 	a := in.m.Actions[action]
 	if a.MaxCalls > 0 && s.Calls[action] >= a.MaxCalls {
@@ -352,7 +358,7 @@ func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 	in.globals = next.Globals
 	in.cur = next
 	in.old = nil
-	in.steps = 0
+	in.steps, in.once = 0, nil
 	in.clock = s.Clock
 	label := in.ResumeLabel(t)
 	key := strings.TrimSuffix(label, " [task "+strconv.Itoa(t.ID)+"]")

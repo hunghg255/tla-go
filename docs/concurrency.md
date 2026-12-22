@@ -125,12 +125,25 @@ A lock prints as `unlocked`, `write-locked`, `rwmutex(2 readers)`, or
 that is not held is a fatal error (exit 12, `runtime`). `RLock` and
 `Lock` block only as statements of an action or of a goroutine. In a
 helper function they work when they don't have to wait. `&mu` and
-`*sync.RWMutex` parameters name the same lock. `RLocker` and an
-embedded `sync.RWMutex` (`c.RLock()` on a struct that embeds it) are not
-supported yet.
+`*sync.RWMutex` parameters name the same lock. `RLocker` is
+not supported yet.
 
 The replay runs traces with an `RWMutex` on the compiled code, unless a
 call in the trace is blocked.
+
+### Locks in structs
+
+A lock can be a field (`c.mu.Lock()`) or embedded, by value or as a
+pointer, at any depth (`c.Lock()` on a `struct{ sync.Mutex; ... }`). The
+same holds for `sync.RWMutex` and `sync.WaitGroup`.
+
+Copying a struct copies its lock, as in Go: the copy is a separate lock.
+A method with a value receiver therefore locks a copy and keeps no one
+out. [embed_copied_lock.go](../testdata/models/embed_copied_lock.go) finds
+that bug. The check stops with `unsupported` when it would have to compare
+structs that hold a lock, use one as a map key, use a copy of an `RWMutex`
+or `WaitGroup` made while a call was blocked on it, or assign over a lock
+that a call is blocked on.
 
 ## A bounded number of requests
 

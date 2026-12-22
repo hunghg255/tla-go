@@ -42,6 +42,8 @@ type Interp struct {
 	cur     *State // the state a step is building: goroutines and blocked calls live in it
 	running *Task  // the call the step runs, which a go statement's goroutine takes its fairness from
 
+	once map[*ast.CallExpr]Value // set while x op= y evaluates x (see update)
+
 	// the choices of the step being run (see choose)
 	choices   []int
 	choicePos int
@@ -167,14 +169,14 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	if model.IsMutex(t) {
 		return &MutexObj{}
 	}
-	if isWaitGroup(t) {
+	if syncName(t) == "WaitGroup" {
 		return &WaitGroupObj{}
 	}
-	if isRWMutex(t) {
+	if syncName(t) == "RWMutex" {
 		return &RWMutexObj{W: &MutexObj{}}
 	}
-	if v, ok := syncPtrZero(t); ok {
-		return v
+	if isSyncPtr(t) {
+		return SyncPtr{}
 	}
 	if model.IsTime(t) {
 		return TimeVal{}
@@ -339,6 +341,9 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 	case *ast.BinaryExpr:
 		return in.binary(e, sc)
 	case *ast.CallExpr:
+		if in.once != nil {
+			return in.onceCall(e, sc)
+		}
 		return in.call(e, sc)
 	case *ast.FuncLit:
 		return in.closure(e, sc)
@@ -350,11 +355,11 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 		return in.slice(e, sc)
 	case *ast.StarExpr:
 		v := in.eval(e.X, sc)
-		if isSyncObj(v) {
-			if isNilValue(v) {
+		if p, ok := v.(SyncPtr); ok {
+			if p.Obj == nil {
 				in.runtimeErr(e, "invalid memory address or nil pointer dereference")
 			}
-			return v
+			return p.Obj
 		}
 		p, ok := v.(PtrVal)
 		if !ok {
@@ -412,7 +417,11 @@ func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
 	if e.Op == token.AND {
 		x := ast.Unparen(e.X)
 		if lit, ok := x.(*ast.CompositeLit); ok {
-			sv, ok := in.eval(lit, sc).(*StructVal)
+			v := in.eval(lit, sc)
+			if isSyncObj(v) {
+				return SyncPtr{Obj: v}
+			}
+			sv, ok := v.(*StructVal)
 			if !ok {
 				in.unsupported(e, "pointers to values other than structs")
 			}
@@ -420,7 +429,7 @@ func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
 		}
 		v := in.eval(x, sc)
 		if isSyncObj(v) {
-			return v // &mu, &wg: the object is its own address
+			return SyncPtr{Obj: v} // &mu, &wg
 		}
 		sv, ok := v.(*StructVal)
 		if !ok {
@@ -468,6 +477,9 @@ func (in *Interp) binary(e *ast.BinaryExpr, sc *Scope) Value {
 
 // binop applies op to two values; xt is the operands' type and rt the result's.
 func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Type) Value {
+	if (op == token.EQL || op == token.NEQ) && xt != nil && holdsSync(xt) {
+		in.unsupported(at, "comparing values that hold a sync.Mutex, RWMutex or WaitGroup")
+	}
 	switch op {
 	case token.EQL:
 		return equalValues(x, y)
@@ -594,7 +606,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 	if p, ok := t.Underlying().(*types.Pointer); ok { // &T elided in []*T{{...}}
 		v := in.compositeLit(e, p.Elem(), sc)
 		if isSyncObj(v) {
-			return v
+			return SyncPtr{Obj: v}
 		}
 		sv, ok := v.(*StructVal)
 		if !ok {
@@ -608,7 +620,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		}
 		return in.typed(copyValue(in.eval(x, sc)), et, x)
 	}
-	if model.IsMutex(t) || isWaitGroup(t) || isRWMutex(t) {
+	if syncName(t) != "" {
 		return in.Zero(t, e) // sync.Mutex{}, sync.WaitGroup{}: a fresh zero
 	}
 	switch u := t.Underlying().(type) {
@@ -802,77 +814,99 @@ func (in *Interp) slice(e *ast.SliceExpr, sc *Scope) Value {
 
 // setSlot stores v in a variable, element or field. A struct or array is
 // copied into the existing storage, so pointers to it see the new value.
-func setSlot(slot *Value, v Value) {
+func (in *Interp) setSlot(at ast.Node, slot *Value, v Value) {
+	in.moveInto(at, slot, copyValue(v))
+}
+
+// moveInto stores v, which nothing else holds, in a slot.
+func (in *Interp) moveInto(at ast.Node, slot *Value, v Value) {
 	switch old := (*slot).(type) {
 	case *StructVal:
-		if nv, ok := v.(*StructVal); ok && nv != old {
-			c := copyValue(nv).(*StructVal)
-			copy(old.Fields, c.Fields)
+		if nv, ok := v.(*StructVal); ok {
+			for i := range old.Fields {
+				in.moveInto(at, &old.Fields[i], nv.Fields[i])
+			}
 			return
 		}
 	case *ArrayVal:
-		if nv, ok := v.(*ArrayVal); ok && nv != old {
-			c := copyValue(nv).(*ArrayVal)
-			copy(old.Elems, c.Elems)
+		if nv, ok := v.(*ArrayVal); ok {
+			for i := range old.Elems {
+				in.moveInto(at, &old.Elems[i], nv.Elems[i])
+			}
 			return
 		}
+	case *MutexObj, *RWMutexObj, *WaitGroupObj:
+		in.overwriteSync(at, old, v)
+		return
 	}
-	*slot = copyValue(v)
+	*slot = v
 }
 
 // store assigns v to the place e names.
 func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
-	v = in.typed(v, in.typeOf(e), e)
+	in.place(e, sc)(v)
+}
+
+// place evaluates the operands of an assignment's left side (indexes and
+// pointers) and returns the store into the place they name. Go evaluates
+// them, and the right side, before it assigns anything.
+func (in *Interp) place(e ast.Expr, sc *Scope) func(Value) {
+	set := in.placeOf(e, sc)
+	return func(v Value) { set(in.typed(v, in.typeOf(e), e)) }
+}
+
+func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 	switch e := e.(type) {
 	case *ast.ParenExpr:
-		in.store(e.X, sc, v)
+		return in.placeOf(e.X, sc)
 	case *ast.Ident:
 		if e.Name == "_" {
-			return
+			return func(Value) {}
 		}
-		obj := in.m.Info.ObjectOf(e)
-		if gv, ok := obj.(*types.Var); ok {
+		if gv, ok := in.m.Info.ObjectOf(e).(*types.Var); ok {
 			if idx, ok := in.m.VarIndex[gv]; ok {
-				setSlot(&in.globals[idx], v)
-				return
+				return func(v Value) { in.setSlot(e, &in.globals[idx], v) }
 			}
 		}
 		s, i := sc.lookup(e.Name)
 		if s == nil {
 			in.unsupported(e, "assigning to %s", e.Name)
 		}
-		setSlot(&s.Vals[i], v)
+		return func(v Value) { in.setSlot(e, &s.Vals[i], v) }
 	case *ast.IndexExpr:
-		x := in.eval(e.X, sc)
-		switch xv := x.(type) {
+		switch xv := in.eval(e.X, sc).(type) {
 		case *MapObj:
-			if xv == nil {
-				in.runtimeErr(e, "assignment to entry in nil map")
-			}
 			k := copyValue(in.eval(e.Index, sc))
-			key := keyString(k)
-			if entry, ok := xv.Entries[key]; ok {
-				setSlot(&entry.Val, v)
-			} else {
-				xv.Entries[key] = &MapEntry{Key: k, Val: copyValue(v)}
+			return func(v Value) {
+				if xv == nil {
+					in.runtimeErr(e, "assignment to entry in nil map")
+				}
+				key := keyString(k)
+				if entry, ok := xv.Entries[key]; ok {
+					in.setSlot(e, &entry.Val, v)
+				} else {
+					xv.Entries[key] = &MapEntry{Key: k, Val: copyValue(v)}
+				}
 			}
-			return
 		case SliceVal:
 			i := in.evalInt(e.Index, sc)
-			if i < 0 || i >= int64(xv.Len) {
-				in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+			return func(v Value) {
+				if i < 0 || i >= int64(xv.Len) {
+					in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+				}
+				in.setSlot(e, &xv.Arr.Elems[xv.Off+int(i)], v)
 			}
-			setSlot(&xv.Arr.Elems[xv.Off+int(i)], v)
-			return
 		case *ArrayVal:
 			i := in.evalInt(e.Index, sc)
-			if i < 0 || i >= int64(len(xv.Elems)) {
-				in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+			return func(v Value) {
+				if i < 0 || i >= int64(len(xv.Elems)) {
+					in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+				}
+				in.setSlot(e, &xv.Elems[i], v)
 			}
-			setSlot(&xv.Elems[i], v)
-			return
+		default:
+			in.unsupported(e, "assigning into %s", Format(xv))
 		}
-		in.unsupported(e, "assigning into %s", Format(x))
 	case *ast.SelectorExpr:
 		sel, ok := in.m.Info.Selections[e]
 		if !ok || sel.Kind() != types.FieldVal {
@@ -883,30 +917,63 @@ func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
 		for _, idx := range path[:len(path)-1] {
 			v0 = in.field(e, v0, idx)
 		}
-		if p, ok := v0.(PtrVal); ok {
-			if p.Target == nil {
+		return func(v Value) {
+			if p, ok := v0.(PtrVal); ok {
+				if p.Target == nil {
+					in.runtimeErr(e, "invalid memory address or nil pointer dereference")
+				}
+				v0 = p.Target
+			}
+			sv, ok := v0.(*StructVal)
+			if !ok {
+				in.unsupported(e, "assigning a field of %s", Format(v0))
+			}
+			in.setSlot(e, &sv.Fields[path[len(path)-1]], v)
+		}
+	case *ast.StarExpr:
+		x := in.eval(e.X, sc)
+		return func(v Value) {
+			if isNilValue(x) {
 				in.runtimeErr(e, "invalid memory address or nil pointer dereference")
 			}
-			v0 = p.Target
+			var slot Value
+			switch p := x.(type) {
+			case SyncPtr:
+				slot = p.Obj
+			case PtrVal:
+				slot = p.Target
+			default:
+				in.unsupported(e, "assigning through this pointer")
+			}
+			in.setSlot(e, &slot, v)
 		}
-		sv, ok := v0.(*StructVal)
-		if !ok {
-			in.unsupported(e, "assigning a field of %s", Format(v0))
-		}
-		setSlot(&sv.Fields[path[len(path)-1]], v)
-	case *ast.StarExpr:
-		p, ok := in.eval(e.X, sc).(PtrVal)
-		if !ok {
-			in.unsupported(e, "assigning through this pointer")
-		}
-		if p.Target == nil {
-			in.runtimeErr(e, "invalid memory address or nil pointer dereference")
-		}
-		var slot Value = p.Target
-		setSlot(&slot, v)
-	default:
-		in.unsupported(e, "assigning to %T", e)
 	}
+	in.unsupported(e, "assigning to %T", e)
+	return nil
+}
+
+// update runs x op= y and x++: x's operands are evaluated once.
+func (in *Interp) update(s ast.Node, x ast.Expr, sc *Scope, op token.Token, y func(cur Value) Value) {
+	outer := in.once
+	in.once = map[*ast.CallExpr]Value{}
+	set := in.place(x, sc)
+	cur := in.eval(x, sc)
+	in.once = outer
+	set(in.binop(s, op, cur, y(cur), in.typeOf(x), in.typeOf(x)))
+}
+
+// onceCall evaluates a call in the left side of x op= y, which is read and
+// then assigned, only the first time.
+func (in *Interp) onceCall(e *ast.CallExpr, sc *Scope) Value {
+	once := in.once
+	if v, ok := once[e]; ok {
+		return v
+	}
+	in.once = nil // the calls the callee makes are its own
+	v := in.call(e, sc)
+	in.once = once
+	once[e] = v
+	return v
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
@@ -929,5 +996,8 @@ func isTimerPtr(t types.Type) bool {
 func (in *Interp) checkMapKey(key types.Type, at ast.Node) {
 	if _, ok := key.Underlying().(*types.Chan); ok || isTimerPtr(key) {
 		in.unsupported(at, "channels and timers as map keys")
+	}
+	if isSyncPtr(key) || holdsSync(key) {
+		in.unsupported(at, "map keys that hold or point to a sync.Mutex, RWMutex or WaitGroup")
 	}
 }

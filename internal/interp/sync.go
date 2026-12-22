@@ -16,40 +16,55 @@ import (
 // released Wait returns ("WaitGroup is reused before previous Wait has
 // returned"), and so does tla-go.
 
-// WaitGroupObj is a sync.WaitGroup. A *sync.WaitGroup is the object itself.
+// WaitGroupObj is a sync.WaitGroup.
 type WaitGroupObj struct {
 	Count   int
 	Waiters []int // the tasks blocked in Wait
+	Torn    bool  // a copy made while a call was blocked (see copySync)
 }
 
-func isSyncNamed(t types.Type, name string) bool {
-	named, ok := t.(*types.Named)
-	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync" && named.Obj().Name() == name
+// SyncPtr is a *sync.Mutex, *sync.RWMutex or *sync.WaitGroup. Obj is nil
+// for a nil pointer.
+type SyncPtr struct{ Obj Value }
+
+// syncName returns Mutex, RWMutex or WaitGroup when t is that type of
+// package sync, and "" otherwise.
+func syncName(t types.Type) string {
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "sync" {
+		return ""
+	}
+	switch name := named.Obj().Name(); name {
+	case "Mutex", "RWMutex", "WaitGroup":
+		return name
+	}
+	return ""
 }
 
-// isWaitGroup reports whether t is sync.WaitGroup.
-func isWaitGroup(t types.Type) bool { return isSyncNamed(t, "WaitGroup") }
-
-// syncPtrZero returns the nil of *sync.Mutex or *sync.WaitGroup, which are
-// the objects themselves.
-func syncPtrZero(t types.Type) (Value, bool) {
+func isSyncPtr(t types.Type) bool {
 	p, ok := t.(*types.Pointer)
-	if !ok {
-		return nil, false
-	}
-	switch {
-	case isSyncNamed(p.Elem(), "Mutex"):
-		return (*MutexObj)(nil), true
-	case isWaitGroup(p.Elem()):
-		return (*WaitGroupObj)(nil), true
-	case isRWMutex(p.Elem()):
-		return (*RWMutexObj)(nil), true
-	}
-	return nil, false
+	return ok && syncName(p.Elem()) != ""
 }
 
-// isSyncObj reports whether v is a mutex or a wait group, whose address is
-// the object itself.
+// holdsSync reports whether a value of type t has a lock or a wait group
+// inside it.
+func holdsSync(t types.Type) bool {
+	if syncName(t) != "" {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsSync(u.Field(i).Type()) {
+				return true
+			}
+		}
+	case *types.Array:
+		return holdsSync(u.Elem())
+	}
+	return false
+}
+
 func isSyncObj(v Value) bool {
 	switch v.(type) {
 	case *MutexObj, *WaitGroupObj, *RWMutexObj:
@@ -58,21 +73,144 @@ func isSyncObj(v Value) bool {
 	return false
 }
 
-// waitGroupCall resolves wg.Add, wg.Done, wg.Wait and wg.Go.
-func (in *Interp) waitGroupCall(call *ast.CallExpr, x ast.Expr, method string, sc *Scope) *callable {
-	wg, ok := in.eval(x, sc).(*WaitGroupObj)
-	if !ok {
-		in.unsupported(call, "this WaitGroup")
+// copySync copies a lock or a wait group as Go copies its struct: the copy
+// starts in the same state and is a lock of its own. Calls blocked on the
+// original don't wait for the copy, but Go's counters in it still count
+// them, so the copy is marked and can't be used.
+func copySync(v Value) Value {
+	switch v := v.(type) {
+	case *MutexObj:
+		return &MutexObj{Held: v.Held}
+	case *RWMutexObj:
+		return &RWMutexObj{W: &MutexObj{Held: v.W.Held}, Readers: v.Readers, Wait: v.Wait,
+			Torn: v.Torn || len(v.RQ) > 0 || v.Writer != 0}
+	case *WaitGroupObj:
+		return &WaitGroupObj{Count: v.Count, Torn: v.Torn || len(v.Waiters) > 0}
 	}
-	if wg == nil {
-		in.runtimeErr(call, "invalid memory address or nil pointer dereference")
+	return v
+}
+
+// overwriteSync is mu = v for a lock or a wait group. Pointers to it see
+// the new state.
+func (in *Interp) overwriteSync(at ast.Node, old, v Value) {
+	blocked := false
+	if in.cur != nil {
+		for _, t := range in.cur.Tasks {
+			blocked = blocked || t.On == old
+		}
 	}
-	switch method {
-	case "Add", "Done", "Wait", "Go":
-		return &callable{kind: callLib, name: "sync.WaitGroup." + method, recv: wg}
+	if blocked {
+		in.unsupported(at, "assigning over a lock or a WaitGroup that a call is blocked on")
 	}
-	in.unsupported(call, "the method (*sync.WaitGroup).%s", method)
+	switch old := old.(type) {
+	case *MutexObj:
+		*old = *v.(*MutexObj)
+	case *RWMutexObj:
+		nv := v.(*RWMutexObj)
+		w := old.W
+		*w = *nv.W
+		*old = *nv
+		old.W = w
+	case *WaitGroupObj:
+		*old = *v.(*WaitGroupObj)
+	}
+}
+
+// syncMethod returns the type of package sync whose method sel is, also
+// when a struct that embeds the type promotes the method.
+func syncMethod(sel *types.Selection) string {
+	if sel == nil || sel.Kind() != types.MethodVal {
+		return ""
+	}
+	recv := sel.Obj().(*types.Func).Type().(*types.Signature).Recv().Type()
+	if p, ok := recv.(*types.Pointer); ok {
+		recv = p.Elem()
+	}
+	return syncName(recv)
+}
+
+// syncObj evaluates the lock or wait group a method is called on: x in
+// x.Lock(), or the field of x that promotes Lock.
+func (in *Interp) syncObj(call *ast.CallExpr, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+	v := in.eval(f.X, sc)
+	path := sel.Index()
+	for _, i := range path[:len(path)-1] {
+		v = in.field(call, v, i)
+	}
+	if p, ok := v.(SyncPtr); ok {
+		if p.Obj == nil {
+			in.runtimeErr(call, "invalid memory address or nil pointer dereference")
+		}
+		v = p.Obj
+	}
+	torn := false
+	switch v := v.(type) {
+	case *MutexObj:
+	case *RWMutexObj:
+		torn = v.Torn
+	case *WaitGroupObj:
+		torn = v.Torn
+	default:
+		in.unsupported(call, "calling %s on this value", f.Sel.Name)
+	}
+	if torn {
+		in.unsupported(call, "using a copy of an RWMutex or a WaitGroup made while a call was blocked on it")
+	}
+	return v
+}
+
+// syncCall is a call of a method of obj, of the type named typ.
+func (in *Interp) syncCall(call *ast.CallExpr, typ, method string, obj Value) *callable {
+	switch typ + "." + method {
+	case "Mutex.Lock":
+		return &callable{kind: callMutexLock, recv: obj}
+	case "Mutex.Unlock":
+		return &callable{kind: callMutexUnlock, recv: obj}
+	case "Mutex.TryLock":
+		return &callable{kind: callMutexTryLock, recv: obj}
+	case "RWMutex.Lock", "RWMutex.Unlock", "RWMutex.RLock", "RWMutex.RUnlock", "RWMutex.TryLock", "RWMutex.TryRLock",
+		"WaitGroup.Add", "WaitGroup.Done", "WaitGroup.Wait", "WaitGroup.Go":
+		return &callable{kind: callLib, name: "sync." + typ + "." + method, recv: obj}
+	}
+	in.unsupported(call, "the method (*sync.%s).%s", typ, method)
 	return nil
+}
+
+// blockingSync returns the selector of a call that can block in package
+// sync, and its name, as in RWMutex.Lock; nil for any other call.
+func (in *Interp) blockingSync(call *ast.CallExpr) (*ast.SelectorExpr, string) {
+	f, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return nil, ""
+	}
+	typ := syncMethod(in.m.Info.Selections[f])
+	switch what := typ + "." + f.Sel.Name; what {
+	case "Mutex.Lock", "RWMutex.Lock", "RWMutex.RLock", "WaitGroup.Wait":
+		return f, what
+	}
+	return nil, ""
+}
+
+// syncStmt runs a statement that can block in package sync. It reports
+// whether the call blocks.
+func (in *Interp) syncStmt(t *Task, s *ast.ExprStmt, what string, obj Value, sync bool) bool {
+	switch what {
+	case "RWMutex.Lock", "RWMutex.RLock":
+		return in.rwLockStmt(t, s, obj.(*RWMutexObj), what == "RWMutex.RLock", sync)
+	case "WaitGroup.Wait":
+		return in.waitStmt(t, s, obj.(*WaitGroupObj), sync)
+	}
+	mu := obj.(*MutexObj)
+	if !mu.Held {
+		mu.Held = true
+		return false
+	}
+	if sync {
+		in.unsupported(s, "a mutex.Lock() that waits outside an action's own statements (in a helper or a rule)")
+	}
+	t.Waiting = mu
+	t.Line = in.m.Fset.Position(s.Pos()).Line
+	return true
 }
 
 // waitGroupLibrary runs the WaitGroup methods that never block.
@@ -133,26 +271,6 @@ func (in *Interp) waitStmt(t *Task, s *ast.ExprStmt, wg *WaitGroupObj, sync bool
 	return true
 }
 
-// waitCall returns the wait group of a statement wg.Wait(), or nil.
-func (in *Interp) waitCall(call *ast.CallExpr, sc *Scope) *WaitGroupObj {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Wait" {
-		return nil
-	}
-	s := in.m.Info.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal {
-		return nil
-	}
-	recv := s.Recv()
-	if p, ok := recv.(*types.Pointer); ok {
-		recv = p.Elem()
-	}
-	if !isWaitGroup(recv) {
-		return nil
-	}
-	return in.waitGroupCall(call, sel.X, "Wait", sc).recv.(*WaitGroupObj)
-}
-
 func formatWaitGroup(v *WaitGroupObj) string {
 	return "waitgroup(" + strconv.Itoa(v.Count) + ")"
 }
@@ -166,31 +284,14 @@ func formatWaitGroup(v *WaitGroupObj) string {
 // can deadlock with a writer). Unlock lets every blocked reader in at once,
 // then frees the inner mutex for the next writer.
 
-// RWMutexObj is a sync.RWMutex. A *sync.RWMutex is the object itself.
+// RWMutexObj is a sync.RWMutex.
 type RWMutexObj struct {
 	W       *MutexObj // held by a writer, from Lock until Unlock
 	Readers int       // readers that hold the lock or wait for it (Go's readerCount)
 	Wait    int       // readers the writer still waits for (Go's readerWait)
 	RQ      []int     // readers blocked until the writer unlocks
 	Writer  int       // the writer waiting for readers to leave; 0 if none
-}
-
-func isRWMutex(t types.Type) bool { return isSyncNamed(t, "RWMutex") }
-
-func (in *Interp) rwMutexCall(call *ast.CallExpr, x ast.Expr, method string, sc *Scope) *callable {
-	rw, ok := in.eval(x, sc).(*RWMutexObj)
-	if !ok {
-		in.unsupported(call, "this RWMutex")
-	}
-	if rw == nil {
-		in.runtimeErr(call, "invalid memory address or nil pointer dereference")
-	}
-	switch method {
-	case "Lock", "Unlock", "RLock", "RUnlock", "TryLock", "TryRLock":
-		return &callable{kind: callLib, name: "sync.RWMutex." + method, recv: rw}
-	}
-	in.unsupported(call, "the method (*sync.RWMutex).%s", method)
-	return nil
+	Torn    bool      // a copy made while a call was blocked (see copySync)
 }
 
 // rwMutexLibrary runs the RWMutex methods where they do not block.
@@ -299,26 +400,6 @@ func (in *Interp) rwLockStmt(t *Task, s *ast.ExprStmt, rw *RWMutexObj, read, syn
 	rw.Writer = t.ID
 	t.Op = &ChanOp{Node: s, Chosen: -1, What: "RWMutex.Lock"}
 	return true
-}
-
-// rwLockCall returns the RWMutex of a statement rw.Lock() or rw.RLock().
-func (in *Interp) rwLockCall(call *ast.CallExpr, sc *Scope) (rw *RWMutexObj, read bool) {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok || (sel.Sel.Name != "Lock" && sel.Sel.Name != "RLock") {
-		return nil, false
-	}
-	s := in.m.Info.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal {
-		return nil, false
-	}
-	recv := s.Recv()
-	if p, ok := recv.(*types.Pointer); ok {
-		recv = p.Elem()
-	}
-	if !isRWMutex(recv) {
-		return nil, false
-	}
-	return in.rwMutexCall(call, sel.X, sel.Sel.Name, sc).recv.(*RWMutexObj), sel.Sel.Name == "RLock"
 }
 
 func formatRWMutex(v *RWMutexObj) string {

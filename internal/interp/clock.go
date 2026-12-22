@@ -71,7 +71,7 @@ func (in *Interp) passTime(s *State) (step *Step, err error) {
 	defer catch(&err)
 	next := Clone(s)
 	next.Clock++
-	in.globals, in.cur, in.old, in.steps = next.Globals, next, nil, 0
+	in.globals, in.cur, in.old, in.steps, in.once = next.Globals, next, nil, 0, nil
 	in.clock = next.Clock
 	in.fireTimers(in.now())
 	label := "time passes to " + FormatTime(in.Now(next))

@@ -44,7 +44,9 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] `sync.RWMutex` (`RLock`, `RUnlock`, `Lock`, `Unlock`, `TryLock`,
       `TryRLock`) with Go's writer preference; replayed on the compiled
       code when no call in the trace is blocked.
-- [ ] `sync.Cond`, `context`, embedded mutexes.
+- [x] Embedded `sync.Mutex`, `RWMutex` and `WaitGroup`, pointers to them,
+      and copies of them as separate locks.
+- [ ] `sync.Cond`, `context`.
 - [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.

@@ -752,6 +752,15 @@ func argLabel(v Value) string {
 		if v.Ch != nil {
 			return "timer"
 		}
+	case SyncPtr:
+		switch v.Obj.(type) {
+		case *MutexObj:
+			return "&mutex"
+		case *RWMutexObj:
+			return "&rwmutex"
+		case *WaitGroupObj:
+			return "&waitgroup"
+		}
 	}
 	return Format(v)
 }
