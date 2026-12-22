@@ -242,7 +242,7 @@ says how many ways there are.
 - Rules read channels (`len`, `cap`, comparing with nil) but don't send,
   receive or start goroutines.
 - Channels and timers can't be map keys.
-- Not yet: `sync.Cond`, `sync.RWMutex`, `context`, `time.AfterFunc`.
+- Not yet: `sync.Cond`, `context`, `time.AfterFunc`.
 
 ## What the check does not do
 

@@ -43,6 +43,9 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 	}
 	for _, st := range res.Trace {
 		for _, t := range st.State.Tasks {
+			if t.Op != nil {
+				return Outcome{Skipped: true, Reason: "a call in the trace blocks in package sync, which a replay cannot pause"}
+			}
 			if t.Waiting != nil {
 				return Outcome{Skipped: true, Reason: "a call in the trace waits for a mutex, which a replay cannot pause"}
 			}
@@ -536,6 +539,7 @@ func tlaRule(name string, f func() bool) {
 
 var tlaErrorType = reflect.TypeOf((*error)(nil)).Elem()
 var tlaMutexType = reflect.TypeOf(sync.Mutex{})
+var tlaRWMutexType = reflect.TypeOf(sync.RWMutex{})
 
 func tlaFormat(p any) string {
 	var b strings.Builder
@@ -565,6 +569,32 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			b.WriteString("unlocked")
 		} else {
 			b.WriteString("locked")
+		}
+		return
+	}
+	if v.Type() == tlaRWMutexType {
+		// sync.RWMutex's own counters, read as the interpreter prints them
+		const maxReaders = 1 << 30
+		rc := int(v.FieldByName("readerCount").FieldByName("v").Int())
+		wait := int(v.FieldByName("readerWait").FieldByName("v").Int())
+		held := rc < 0
+		if held {
+			rc += maxReaders
+		}
+		readers := strconv.Itoa(rc) + " readers"
+		if rc == 1 {
+			readers = "1 reader"
+		}
+		// A replayed trace has no blocked call, so no reader waits.
+		switch {
+		case held && wait == 0:
+			b.WriteString("write-locked")
+		case held:
+			b.WriteString("rwmutex(" + readers + ", a writer waiting)")
+		case rc > 0:
+			b.WriteString("rwmutex(" + readers + ")")
+		default:
+			b.WriteString("unlocked")
 		}
 		return
 	}

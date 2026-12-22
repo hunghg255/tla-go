@@ -58,7 +58,10 @@ Semantics to know:
   run as Go's runtime and package sync run them, in every order the goroutines can run
   ([Channels and goroutines](channels.md)). Native engine only.
 
-Not supported yet: `sync.Cond`, `sync.RWMutex`,
+`sync.RWMutex` runs too, with Go's writer preference
+([Concurrency](concurrency.md#syncrwmutex)).
+
+Not supported yet: `sync.Cond`, an embedded `sync.Mutex` or `sync.RWMutex`,
 `context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set

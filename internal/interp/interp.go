@@ -170,6 +170,9 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	if isWaitGroup(t) {
 		return &WaitGroupObj{}
 	}
+	if isRWMutex(t) {
+		return &RWMutexObj{W: &MutexObj{}}
+	}
 	if v, ok := syncPtrZero(t); ok {
 		return v
 	}
@@ -605,7 +608,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		}
 		return in.typed(copyValue(in.eval(x, sc)), et, x)
 	}
-	if model.IsMutex(t) || isWaitGroup(t) {
+	if model.IsMutex(t) || isWaitGroup(t) || isRWMutex(t) {
 		return in.Zero(t, e) // sync.Mutex{}, sync.WaitGroup{}: a fresh zero
 	}
 	switch u := t.Underlying().(type) {

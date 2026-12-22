@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/types"
 	"strconv"
+	"strings"
 )
 
 // sync.WaitGroup, as package sync runs it.
@@ -41,6 +42,8 @@ func syncPtrZero(t types.Type) (Value, bool) {
 		return (*MutexObj)(nil), true
 	case isWaitGroup(p.Elem()):
 		return (*WaitGroupObj)(nil), true
+	case isRWMutex(p.Elem()):
+		return (*RWMutexObj)(nil), true
 	}
 	return nil, false
 }
@@ -49,7 +52,7 @@ func syncPtrZero(t types.Type) (Value, bool) {
 // the object itself.
 func isSyncObj(v Value) bool {
 	switch v.(type) {
-	case *MutexObj, *WaitGroupObj:
+	case *MutexObj, *WaitGroupObj, *RWMutexObj:
 		return true
 	}
 	return false
@@ -125,7 +128,7 @@ func (in *Interp) waitStmt(t *Task, s *ast.ExprStmt, wg *WaitGroupObj, sync bool
 		t.ID = lowestFreeID(in.cur.Tasks)
 	}
 	wg.Waiters = append(wg.Waiters, t.ID)
-	t.Op = &ChanOp{Node: s, Chosen: -1}
+	t.Op = &ChanOp{Node: s, Chosen: -1, What: "WaitGroup.Wait"}
 	t.Line = in.m.Fset.Position(s.Pos()).Line
 	return true
 }
@@ -152,4 +155,203 @@ func (in *Interp) waitCall(call *ast.CallExpr, sc *Scope) *WaitGroupObj {
 
 func formatWaitGroup(v *WaitGroupObj) string {
 	return "waitgroup(" + strconv.Itoa(v.Count) + ")"
+}
+
+// sync.RWMutex, as package sync runs it (rwmutex.go).
+//
+// Writers take the inner mutex first. A writer that has it counts the
+// readers holding the lock and waits until they have all left; while it
+// waits or holds the lock, a new RLock blocks, even though only readers
+// hold the lock (Go prefers the writer, so a reader that takes RLock twice
+// can deadlock with a writer). Unlock lets every blocked reader in at once,
+// then frees the inner mutex for the next writer.
+
+// RWMutexObj is a sync.RWMutex. A *sync.RWMutex is the object itself.
+type RWMutexObj struct {
+	W       *MutexObj // held by a writer, from Lock until Unlock
+	Readers int       // readers that hold the lock or wait for it (Go's readerCount)
+	Wait    int       // readers the writer still waits for (Go's readerWait)
+	RQ      []int     // readers blocked until the writer unlocks
+	Writer  int       // the writer waiting for readers to leave; 0 if none
+}
+
+func isRWMutex(t types.Type) bool { return isSyncNamed(t, "RWMutex") }
+
+func (in *Interp) rwMutexCall(call *ast.CallExpr, x ast.Expr, method string, sc *Scope) *callable {
+	rw, ok := in.eval(x, sc).(*RWMutexObj)
+	if !ok {
+		in.unsupported(call, "this RWMutex")
+	}
+	if rw == nil {
+		in.runtimeErr(call, "invalid memory address or nil pointer dereference")
+	}
+	switch method {
+	case "Lock", "Unlock", "RLock", "RUnlock", "TryLock", "TryRLock":
+		return &callable{kind: callLib, name: "sync.RWMutex." + method, recv: rw}
+	}
+	in.unsupported(call, "the method (*sync.RWMutex).%s", method)
+	return nil
+}
+
+// rwMutexLibrary runs the RWMutex methods where they do not block.
+func (in *Interp) rwMutexLibrary(call *ast.CallExpr, name string, a []Value) (Value, bool) {
+	const waits = "outside the statements of an action or a goroutine (in a helper function, an init function, a rule or an expression)"
+	switch name {
+	case "sync.RWMutex.Lock":
+		rw := a[0].(*RWMutexObj)
+		if rw.W.Held || rw.Readers != 0 {
+			in.unsupported(call, "an RWMutex.Lock that waits "+waits)
+		}
+		rw.W.Held = true
+	case "sync.RWMutex.RLock":
+		rw := a[0].(*RWMutexObj)
+		if rw.W.Held {
+			in.unsupported(call, "an RWMutex.RLock that waits "+waits)
+		}
+		rw.Readers++
+	case "sync.RWMutex.Unlock":
+		in.rwUnlock(call, a[0].(*RWMutexObj))
+	case "sync.RWMutex.RUnlock":
+		in.rwRUnlock(call, a[0].(*RWMutexObj))
+	case "sync.RWMutex.TryLock":
+		rw := a[0].(*RWMutexObj)
+		if rw.W.Held || rw.Readers != 0 {
+			return false, true
+		}
+		rw.W.Held = true
+		return true, true
+	case "sync.RWMutex.TryRLock":
+		rw := a[0].(*RWMutexObj)
+		if rw.W.Held {
+			return false, true
+		}
+		rw.Readers++
+		return true, true
+	default:
+		return nil, false
+	}
+	return Tuple{}, true
+}
+
+func (in *Interp) rwUnlock(at ast.Node, rw *RWMutexObj) {
+	if !rw.W.Held {
+		in.runtimeErr(at, "fatal error: sync: Unlock of unlocked RWMutex")
+	}
+	for _, id := range rw.RQ { // they hold the lock now: Readers counts them already
+		in.wake(Waiter{Task: id}, nil, false, false)
+	}
+	rw.RQ = nil
+	rw.W.Held = false
+}
+
+func (in *Interp) rwRUnlock(at ast.Node, rw *RWMutexObj) {
+	if rw.Readers == 0 {
+		in.runtimeErr(at, "fatal error: sync: RUnlock of unlocked RWMutex")
+	}
+	rw.Readers--
+	if rw.W.Held {
+		rw.Wait--
+		if rw.Wait == 0 && rw.Writer != 0 {
+			in.wake(Waiter{Task: rw.Writer}, nil, false, false)
+			rw.Writer = 0
+		}
+	}
+}
+
+// rwLockStmt runs a statement rw.Lock() or rw.RLock(). It reports whether
+// the call blocks.
+func (in *Interp) rwLockStmt(t *Task, s *ast.ExprStmt, rw *RWMutexObj, read, sync bool) bool {
+	if op := t.Op; op != nil && op.Node == s {
+		t.Op = nil // woken: the lock is the call's now
+		return false
+	}
+	block := func(what string) bool {
+		if sync || in.cur == nil {
+			in.unsupported(s, "an RWMutex.%s that waits outside the statements of an action or a goroutine (in a helper function, an init function or a rule)", what)
+		}
+		if t.ID == 0 {
+			t.ID = lowestFreeID(in.cur.Tasks)
+		}
+		t.Line = in.m.Fset.Position(s.Pos()).Line
+		return true
+	}
+	if read {
+		rw.Readers++
+		if !rw.W.Held {
+			return false
+		}
+		block("RLock")
+		rw.RQ = append(rw.RQ, t.ID)
+		t.Op = &ChanOp{Node: s, Chosen: -1, What: "RWMutex.RLock"}
+		return true
+	}
+	if rw.W.Held { // another writer: wait for the inner mutex, as for sync.Mutex
+		block("Lock")
+		t.Waiting = rw.W
+		return true
+	}
+	rw.W.Held = true
+	rw.Wait += rw.Readers
+	if rw.Wait == 0 {
+		return false
+	}
+	block("Lock")
+	rw.Writer = t.ID
+	t.Op = &ChanOp{Node: s, Chosen: -1, What: "RWMutex.Lock"}
+	return true
+}
+
+// rwLockCall returns the RWMutex of a statement rw.Lock() or rw.RLock().
+func (in *Interp) rwLockCall(call *ast.CallExpr, sc *Scope) (rw *RWMutexObj, read bool) {
+	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	if !ok || (sel.Sel.Name != "Lock" && sel.Sel.Name != "RLock") {
+		return nil, false
+	}
+	s := in.m.Info.Selections[sel]
+	if s == nil || s.Kind() != types.MethodVal {
+		return nil, false
+	}
+	recv := s.Recv()
+	if p, ok := recv.(*types.Pointer); ok {
+		recv = p.Elem()
+	}
+	if !isRWMutex(recv) {
+		return nil, false
+	}
+	return in.rwMutexCall(call, sel.X, sel.Sel.Name, sc).recv.(*RWMutexObj), sel.Sel.Name == "RLock"
+}
+
+func formatRWMutex(v *RWMutexObj) string {
+	return FormatRWMutex(v.W.Held, v.Wait, v.Readers-len(v.RQ), len(v.RQ))
+}
+
+// FormatRWMutex prints an RWMutex from its counters: whether a writer is
+// in, how many readers it still waits for, how many readers hold the lock
+// and how many wait for it.
+func FormatRWMutex(writer bool, wait, holding, waiting int) string {
+	readers := func(n int) string {
+		if n == 1 {
+			return "1 reader"
+		}
+		return strconv.Itoa(n) + " readers"
+	}
+	var parts []string
+	switch {
+	case writer && wait == 0:
+		parts = append(parts, "write-locked")
+	case writer:
+		parts = append(parts, readers(holding), "a writer waiting")
+	case holding > 0:
+		parts = append(parts, readers(holding))
+	}
+	if waiting > 0 {
+		parts = append(parts, readers(waiting)+" waiting")
+	}
+	if len(parts) == 0 {
+		return "unlocked"
+	}
+	if len(parts) == 1 && parts[0] == "write-locked" {
+		return "write-locked"
+	}
+	return "rwmutex(" + strings.Join(parts, ", ") + ")"
 }

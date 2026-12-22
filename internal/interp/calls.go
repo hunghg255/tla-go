@@ -82,6 +82,9 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 		if isWaitGroup(recvType) {
 			return in.waitGroupCall(call, f.X, method.Name(), sc)
 		}
+		if isRWMutex(recvType) {
+			return in.rwMutexCall(call, f.X, method.Name(), sc)
+		}
 		if model.IsMutex(recvType) {
 			mu, ok := in.eval(f.X, sc).(*MutexObj)
 			if ok && mu == nil {
@@ -696,6 +699,9 @@ func sliceOfStrings(ss []string) SliceVal {
 }
 
 func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
+	if v, ok := in.rwMutexLibrary(call, name, a); ok {
+		return v
+	}
 	if v, ok := in.waitGroupLibrary(call, name, a); ok {
 		return v
 	}

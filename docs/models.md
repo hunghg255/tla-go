@@ -176,6 +176,6 @@ labels, `defer`), `errors`, `fmt.Sprintf`/`Errorf` with `%w`, the common
 `strings`, `strconv`, `slices` and `sort` functions, `sync.Mutex`, function
 values and closures, channels, `select`, `go` statements,
 `sync.WaitGroup` and timers ([Channels and goroutines](channels.md)). Not
-yet: `sync.RWMutex`, `context`, interfaces other than
+yet: `sync.Cond`, `context`, interfaces other than
 `error`, type switches and assertions, generics, imports of your own
 packages.

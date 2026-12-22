@@ -41,7 +41,10 @@ done; unticked ones are the roadmap, most valuable first in each section.
       [channels.md](channels.md).
 - [x] `sync.WaitGroup` (`Add`, `Done`, `Wait`, `Go`), with Go's panics
       for a negative counter and for reuse before `Wait` returns.
-- [ ] `sync.RWMutex`, `sync.Cond`, `context`.
+- [x] `sync.RWMutex` (`RLock`, `RUnlock`, `Lock`, `Unlock`, `TryLock`,
+      `TryRLock`) with Go's writer preference; replayed on the compiled
+      code when no call in the trace is blocked.
+- [ ] `sync.Cond`, `context`, embedded mutexes.
 - [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.

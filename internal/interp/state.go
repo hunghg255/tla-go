@@ -278,6 +278,23 @@ func (e *encoder) value(v Value) {
 		}
 		e.str(v.Msg)
 		e.value(v.Wrap)
+	case *RWMutexObj:
+		e.byte('r')
+		if v == nil {
+			e.byte('0')
+			return
+		}
+		if e.seen(v) {
+			return
+		}
+		e.value(v.W)
+		e.int(int64(v.Readers))
+		e.int(int64(v.Wait))
+		e.int(int64(len(v.RQ)))
+		for _, id := range v.RQ {
+			e.int(int64(id))
+		}
+		e.int(int64(v.Writer))
 	case *WaitGroupObj:
 		e.byte('g')
 		if v == nil {
@@ -434,6 +451,7 @@ func (e *encoder) task(t *Task) {
 		e.value(op.Val)
 		e.bool(op.OK)
 		e.bool(op.Closed)
+		e.str(op.What)
 		e.int(int64(len(op.Cases)))
 		for _, c := range op.Cases {
 			e.value(c.Ch)
@@ -557,6 +575,17 @@ func (c *cloner) value(v Value) Value {
 		c.memo[v] = out
 		out.Wrap = c.value(v.Wrap)
 		return out
+	case *RWMutexObj:
+		if v == nil {
+			return v
+		}
+		if done, ok := c.memo[v]; ok {
+			return done.(*RWMutexObj)
+		}
+		out := &RWMutexObj{Readers: v.Readers, Wait: v.Wait, RQ: append([]int(nil), v.RQ...), Writer: v.Writer}
+		c.memo[v] = out
+		out.W = c.value(v.W).(*MutexObj)
+		return out
 	case *WaitGroupObj:
 		if v == nil {
 			return v
@@ -654,7 +683,7 @@ func (c *cloner) task(t *Task) *Task {
 		out.WG = c.value(t.WG).(*WaitGroupObj)
 	}
 	if op := t.Op; op != nil {
-		nop := &ChanOp{Node: op.Node, Chosen: op.Chosen, Val: c.value(op.Val), OK: op.OK, Closed: op.Closed}
+		nop := &ChanOp{Node: op.Node, Chosen: op.Chosen, Val: c.value(op.Val), OK: op.OK, Closed: op.Closed, What: op.What}
 		for _, cc := range op.Cases {
 			nop.Cases = append(nop.Cases, CommCase{Ch: c.value(cc.Ch).(*ChanObj), Send: cc.Send, Val: c.value(cc.Val)})
 		}

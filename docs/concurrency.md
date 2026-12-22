@@ -103,6 +103,35 @@ func Increment() {
 `waiting for a mutex`. With `--check-deadlock`, two calls that wait on each
 other's mutexes are a deadlock (exit 11).
 
+### sync.RWMutex
+
+`sync.RWMutex` runs as package sync runs it. Readers (`RLock`, `RUnlock`)
+share the lock; a writer (`Lock`, `Unlock`) has it alone. `TryLock` and
+`TryRLock` work too. Go prefers the writer: once a writer waits, a new
+`RLock` waits behind it, even while only readers hold the lock. So a call
+that takes `RLock` twice (directly, or through a helper that locks) can
+deadlock with a writer that comes in between.
+[rw_recursive.go](../testdata/models/rw_recursive.go) finds it:
+
+```text
+State 4: <Report() resumes [task 1]>
+  mu = rwmutex(1 reader, a writer waiting, 1 reader waiting)
+  (Report() [task 1] blocked in RWMutex.RLock at line 23)
+  (Bump() [task 2] blocked in RWMutex.Lock at line 31)
+```
+
+A lock prints as `unlocked`, `write-locked`, `rwmutex(2 readers)`, or
+`rwmutex(1 reader, a writer waiting)`. `RUnlock` or `Unlock` of a lock
+that is not held is a fatal error (exit 12, `runtime`). `RLock` and
+`Lock` block only as statements of an action or of a goroutine. In a
+helper function they work when they don't have to wait. `&mu` and
+`*sync.RWMutex` parameters name the same lock. `RLocker` and an
+embedded `sync.RWMutex` (`c.RLock()` on a struct that embeds it) are not
+supported yet.
+
+The replay runs traces with an `RWMutex` on the compiled code, unless a
+call in the trace is blocked.
+
 ## A bounded number of requests
 
 `//tla:max_calls N` lets an action start at most N times, so you don't
@@ -198,7 +227,7 @@ A panic matches when `errors.Is(value, ErrInsufficient)`, so
 
 ## Not supported yet
 
-- `sync.Cond`, `sync.RWMutex`: use channels or a `sync.WaitGroup`
+- `sync.Cond`: use channels or a `sync.WaitGroup`
   ([Channels and goroutines](channels.md)), or make each concurrent call
   an action and mark its pauses with `tla.Yield`.
 - Fault injection (tla-py's `tla.environment`, `--max-faults`): model a

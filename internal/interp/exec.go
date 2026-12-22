@@ -92,6 +92,13 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					t.Line = in.m.Fset.Position(s.Pos()).Line
 					return statusYielded, nil
 				}
+				if rw, read := in.rwLockCall(call, sc); rw != nil {
+					if in.rwLockStmt(t, s, rw, read, sync) {
+						return statusBlocked, nil
+					}
+					f.PC++
+					continue
+				}
 				if wg := in.waitCall(call, sc); wg != nil {
 					if in.waitStmt(t, s, wg, sync) {
 						return statusBlocked, nil

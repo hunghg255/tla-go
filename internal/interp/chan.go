@@ -68,7 +68,8 @@ type ChanOp struct {
 	Chosen int   // the case another step completed; -1 while blocked
 	Val    Value // the value received
 	OK     bool
-	Closed bool // a send woken by close: it panics when the task goes on
+	Closed bool   // a send woken by close: it panics when the task goes on
+	What   string // a call of package sync that blocks (WaitGroup.Wait, RWMutex.Lock...); "" for a channel statement
 }
 
 // ready reports whether a timer has expired at now.
@@ -717,13 +718,14 @@ func (in *Interp) Blocked(t *Task) string {
 	if op == nil {
 		return ""
 	}
+	if op.What != "" {
+		if op.Chosen >= 0 {
+			return "ready to go on after its " + op.What
+		}
+		return "blocked in " + op.What
+	}
 	what := "receive"
 	switch op.Node.(type) {
-	case *ast.ExprStmt:
-		if op.Chosen >= 0 {
-			return "ready to go on after its WaitGroup.Wait"
-		}
-		return "blocked in WaitGroup.Wait"
 	case *ast.SelectStmt:
 		what = "select"
 	case *ast.SendStmt:

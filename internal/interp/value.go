@@ -288,6 +288,11 @@ func equalValues(a, b Value) bool {
 			return av == bv
 		}
 		return isNilValue(b) && av == nil
+	case *RWMutexObj:
+		if bv, ok := b.(*RWMutexObj); ok {
+			return av == bv
+		}
+		return isNilValue(b) && av == nil
 	case TimerVal:
 		if bv, ok := b.(TimerVal); ok {
 			return av.Ch == bv.Ch
@@ -319,6 +324,8 @@ func isNilValue(v Value) bool {
 	case *MutexObj:
 		return v == nil
 	case *WaitGroupObj:
+		return v == nil
+	case *RWMutexObj:
 		return v == nil
 	case TimerVal:
 		return v.Ch == nil
@@ -445,6 +452,12 @@ func format(b *strings.Builder, v Value) {
 			return
 		}
 		b.WriteString(formatWaitGroup(v))
+	case *RWMutexObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString(formatRWMutex(v))
 	case *MutexObj:
 		if v == nil {
 			b.WriteString("nil")

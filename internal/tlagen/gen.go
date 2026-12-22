@@ -116,6 +116,9 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 	if m.TimeUse != nil {
 		g.fail(m.TimeUse, "package time (the logical clock runs in the native engine only)")
 	}
+	if n := firstRWMutex(m); n != nil {
+		g.fail(n, "sync.RWMutex (it runs in the native engine only)")
+	}
 	for i, v := range m.Vars {
 		if hasFunc(v.Obj.Type(), map[types.Type]bool{}) {
 			g.fail(&ast.Ident{NamePos: v.Obj.Pos(), Name: v.Name}, "function values (the variable %s holds a function)", v.Name)
@@ -664,4 +667,31 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// firstRWMutex returns the first expression of type sync.RWMutex or
+// *sync.RWMutex, or nil.
+func firstRWMutex(m *model.Model) ast.Node {
+	var found ast.Node
+	for _, f := range m.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			e, ok := n.(ast.Expr)
+			if !ok || found != nil {
+				return found == nil
+			}
+			tv, ok := m.Info.Types[e]
+			if !ok || tv.Type == nil {
+				return true
+			}
+			t := tv.Type
+			if p, ok := t.(*types.Pointer); ok {
+				t = p.Elem()
+			}
+			if named, ok := t.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync" && named.Obj().Name() == "RWMutex" {
+				found = e
+			}
+			return true
+		})
+	}
+	return found
 }
