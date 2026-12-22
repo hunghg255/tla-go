@@ -71,11 +71,17 @@ func FindJar() (string, error) {
 	if hex.EncodeToString(sum[:]) != SHA256 {
 		return "", fmt.Errorf("downloading TLC: checksum mismatch")
 	}
-	tmp := jar + ".part"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// A name of its own: another tla-go may be downloading the jar too.
+	tmp, err := os.CreateTemp(filepath.Dir(jar), "tla2tools-*.part")
+	if err != nil {
 		return "", err
 	}
-	return jar, os.Rename(tmp, jar)
+	defer os.Remove(tmp.Name()) // gone already once renamed
+	_, err = tmp.Write(data)
+	if err := errors.Join(err, tmp.Chmod(0o644), tmp.Close()); err != nil {
+		return "", err
+	}
+	return jar, os.Rename(tmp.Name(), jar)
 }
 
 // Run runs TLC on spec (a .tla file) with the given options and returns
