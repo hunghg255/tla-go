@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hunghg255/tla-go/internal/model"
 )
 
 // State is one state of the model: its variables and the calls in flight.
@@ -27,6 +29,12 @@ type Task struct {
 	Waiting *MutexObj // the mutex this task is blocked on, if any
 	Line    int       // where it is paused, for the trace
 	Until   time.Time // in time.Sleep: it goes on once the clock reaches this
+	Op      *ChanOp   // the channel statement it is blocked in, if any
+
+	Go    bool           // a goroutine, started by a go statement
+	Fresh bool           // a goroutine that has not run yet
+	Name  string         // a goroutine's call, as in go worker(1)
+	Fair  model.Fairness // the fairness of its steps: its action's, or its goroutine's
 
 	root  *Scope        // set when the function frame ends, to read named results
 	ftype *ast.FuncType // the type of the function the task runs
@@ -123,6 +131,8 @@ func (f *Frame) stmts() []ast.Stmt {
 		return n.Body.List
 	case *ast.CaseClause:
 		return n.Body
+	case *ast.CommClause:
+		return n.Body
 	}
 	return nil
 }
@@ -155,6 +165,31 @@ func (e *encoder) seen(obj any) bool {
 	}
 	e.ids[obj] = len(e.ids)
 	return false
+}
+
+func (e *encoder) bool(b bool) {
+	if b {
+		e.byte('1')
+	} else {
+		e.byte('0')
+	}
+}
+
+func (e *encoder) time(t time.Time) {
+	if t.IsZero() {
+		e.byte('0')
+		return
+	}
+	e.byte('1')
+	e.int(t.UnixNano())
+}
+
+func (e *encoder) waiters(q []Waiter) {
+	e.int(int64(len(q)))
+	for _, w := range q {
+		e.int(int64(w.Task))
+		e.int(int64(w.Case))
+	}
 }
 
 func (e *encoder) value(v Value) {
@@ -251,6 +286,34 @@ func (e *encoder) value(v Value) {
 		} else {
 			e.byte('0')
 		}
+	case *ChanObj:
+		e.byte('h')
+		if v == nil {
+			e.byte('0')
+			return
+		}
+		if e.seen(v) {
+			return
+		}
+		e.int(int64(v.Cap))
+		e.bool(v.Closed)
+		e.int(int64(len(v.Buf)))
+		for _, x := range v.Buf {
+			e.value(x)
+		}
+		e.waiters(v.RecvQ)
+		e.waiters(v.SendQ)
+		if v.Timer != nil {
+			e.byte('t')
+			e.time(v.Timer.When)
+			e.int(int64(v.Timer.Period))
+		} else {
+			e.byte('-')
+		}
+	case TimerVal:
+		e.byte('k')
+		e.bool(v.Ticker)
+		e.value(v.Ch)
 	case TimeVal:
 		e.byte('z')
 		e.int(v.T.Unix())
@@ -344,6 +407,26 @@ func (e *encoder) task(t *Task) {
 		e.byte('u')
 		e.int(t.Until.UnixNano())
 	}
+	if op := t.Op; op != nil {
+		e.byte('o')
+		e.int(int64(e.nodes[op.Node]))
+		e.int(int64(op.Chosen))
+		e.value(op.Val)
+		e.bool(op.OK)
+		e.bool(op.Closed)
+		e.int(int64(len(op.Cases)))
+		for _, c := range op.Cases {
+			e.value(c.Ch)
+			e.bool(c.Send)
+			e.value(c.Val)
+		}
+	}
+	if t.Go {
+		e.byte('g')
+		e.str(t.Name)
+		e.bool(t.Fresh)
+	}
+	e.int(int64(t.Fair))
 }
 
 // Encode returns the canonical bytes of a state.
@@ -459,6 +542,24 @@ func (c *cloner) value(v Value) Value {
 		out := &MutexObj{Held: v.Held}
 		c.memo[v] = out
 		return out
+	case *ChanObj:
+		if v == nil {
+			return v
+		}
+		if done, ok := c.memo[v]; ok {
+			return done.(*ChanObj)
+		}
+		out := &ChanObj{Elem: v.Elem, Cap: v.Cap, Closed: v.Closed,
+			RecvQ: append([]Waiter(nil), v.RecvQ...), SendQ: append([]Waiter(nil), v.SendQ...)}
+		c.memo[v] = out
+		out.Buf = c.values(v.Buf)
+		if v.Timer != nil {
+			t := *v.Timer
+			out.Timer = &t
+		}
+		return out
+	case TimerVal:
+		return TimerVal{Ch: c.value(v.Ch).(*ChanObj), Ticker: v.Ticker}
 	case *FuncVal:
 		if done, ok := c.memo[v]; ok {
 			return done.(*FuncVal)
@@ -512,7 +613,15 @@ func (c *cloner) values(vs []Value) []Value {
 }
 
 func (c *cloner) task(t *Task) *Task {
-	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line, Until: t.Until}
+	out := &Task{ID: t.ID, Action: t.Action, Args: c.values(t.Args), Line: t.Line, Until: t.Until,
+		Go: t.Go, Fresh: t.Fresh, Name: t.Name, Fair: t.Fair}
+	if op := t.Op; op != nil {
+		nop := &ChanOp{Node: op.Node, Chosen: op.Chosen, Val: c.value(op.Val), OK: op.OK, Closed: op.Closed}
+		for _, cc := range op.Cases {
+			nop.Cases = append(nop.Cases, CommCase{Ch: c.value(cc.Ch).(*ChanObj), Send: cc.Send, Val: c.value(cc.Val)})
+		}
+		out.Op = nop
+	}
 	for _, f := range t.Frames {
 		nf := &Frame{Kind: f.Kind, Node: f.Node, PC: f.PC, Label: f.Label, Idx: f.Idx,
 			Switch: f.Switch, Clause: f.Clause, RangeX: c.value(f.RangeX), RangeKeys: c.values(f.RangeKeys)}
@@ -545,7 +654,29 @@ func Clone(s *State) *State {
 
 // TaskLabel names a task in a trace, e.g. Buy(2) [task 1].
 func (in *Interp) TaskLabel(t *Task) string {
-	return in.CallLabel(t.Action, t.Args) + " [task " + strconv.Itoa(t.ID) + "]"
+	return in.TaskCall(t) + " [task " + strconv.Itoa(t.ID) + "]"
+}
+
+// TaskCall is the call a task runs: Buy(2), or go worker(1).
+func (in *Interp) TaskCall(t *Task) string {
+	if t.Go {
+		return t.Name
+	}
+	return in.CallLabel(t.Action, t.Args)
+}
+
+// ResumeLabel is the label of the step that resumes t.
+func (in *Interp) ResumeLabel(t *Task) string {
+	id := " [task " + strconv.Itoa(t.ID) + "]"
+	switch {
+	case t.Go && t.Fresh:
+		return t.Name + " starts" + id
+	case t.Go:
+		return t.Name + " resumes" + id
+	case len(t.Args) == 0:
+		return in.m.Actions[t.Action].Name + "() resumes" + id
+	}
+	return in.CallLabel(t.Action, t.Args) + " resumes" + id
 }
 
 // CallLabel formats an action call, e.g. Transfer("alice", "bob", 2).

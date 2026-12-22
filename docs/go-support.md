@@ -54,7 +54,12 @@ Semantics to know:
   Two states differ when their functions differ, or their closures
   captured different variables or values.
 
-Not supported yet: goroutines (`go`), channels, `select`, library
+- **Channels, `select`, `go` statements and timers** run as Go's runtime
+  runs them, in every order the goroutines can run
+  ([Channels and goroutines](channels.md)). Native engine only.
+
+Not supported yet: `sync.WaitGroup`, `sync.Cond`, `sync.RWMutex`,
+`context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set
 of every function to try), interfaces other than `error` (and type

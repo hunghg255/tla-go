@@ -273,6 +273,16 @@ func equalValues(a, b Value) bool {
 	case *ErrorObj:
 		bv, ok := b.(*ErrorObj)
 		return ok && av == bv
+	case *ChanObj:
+		if bv, ok := b.(*ChanObj); ok {
+			return av == bv
+		}
+		return isNilValue(b) && av == nil
+	case TimerVal:
+		if bv, ok := b.(TimerVal); ok {
+			return av.Ch == bv.Ch
+		}
+		return isNilValue(b) && av.Ch == nil
 	}
 	if isNilValue(b) {
 		return isNilValue(a)
@@ -294,6 +304,10 @@ func isNilValue(v Value) bool {
 		return v.Target == nil
 	case *ErrorObj:
 		return v == nil
+	case *ChanObj:
+		return v == nil
+	case TimerVal:
+		return v.Ch == nil
 	}
 	return false
 }
@@ -422,6 +436,19 @@ func format(b *strings.Builder, v Value) {
 		b.WriteString(v.Name())
 	case TimeVal:
 		b.WriteString(FormatTime(v.T))
+	case *ChanObj:
+		if v == nil {
+			b.WriteString("nil")
+			return
+		}
+		formatChan(b, v)
+	case TimerVal:
+		if v.Ch == nil {
+			b.WriteString("nil")
+			return
+		}
+		b.WriteString("&")
+		formatChan(b, v.Ch)
 	case Tuple:
 		b.WriteString("(")
 		for i, e := range v {

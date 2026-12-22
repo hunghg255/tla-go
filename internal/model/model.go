@@ -102,7 +102,9 @@ type Model struct {
 	Skipped     []Skipped
 	Inits       []*ast.FuncDecl // func init(), run after the variables' initializers
 	NodeIDs     map[ast.Node]int
-	TimeUse     ast.Node // the first use of time.Now, Since, Until or Sleep; the model then has a clock
+	TimeUse     ast.Node                   // the first use of time.Now, Since, Until, Sleep or a timer; the model then has a clock
+	GoFairness  map[*ast.FuncDecl]Fairness // //tla:fair on a function that goroutines run
+	ChanUse     ast.Node                   // the first channel, go statement or select; the replay cannot follow them
 	Nodes       []ast.Node
 	Consts      map[*types.Named][]*types.Const
 }
@@ -447,8 +449,15 @@ func (m *Model) classify() error {
 				m.StepRules = append(m.StepRules, &Rule{name, d})
 			}
 		case !ast.IsExported(name):
-			if fairness != Unfair || len(values) > 0 || maxCalls > 0 || expected != nil {
+			if len(values) > 0 || maxCalls > 0 || expected != nil {
 				return errorf("%s: %s has directives but is not exported, so it is not an action", m.Pos(d.Pos()), name)
+			}
+			if fairness != Unfair {
+				// a function goroutines run: its goroutines are fair
+				if m.GoFairness == nil {
+					m.GoFairness = map[*ast.FuncDecl]Fairness{}
+				}
+				m.GoFairness[d] = fairness
 			}
 		case sig.Results().Len() == 0:
 			a := &Action{Name: name, Decl: d, Fairness: fairness, MaxCalls: maxCalls, Expected: expected}
@@ -548,14 +557,24 @@ func (m *Model) IsTlaCall(call *ast.CallExpr, name string) bool {
 // readsClock are the functions of package time that read or wait on the
 // clock. A model that uses only durations or zero times has no clock: time
 // passing would change nothing it can see.
-var readsClock = map[string]bool{"Now": true, "Since": true, "Until": true, "Sleep": true}
+var readsClock = map[string]bool{"Now": true, "Since": true, "Until": true, "Sleep": true,
+	"After": true, "NewTimer": true, "NewTicker": true, "Tick": true, "AfterFunc": true}
 
 // findTimeUse finds the first call that reads the clock.
 func (m *Model) findTimeUse() {
 	for _, f := range m.Files {
 		ast.Inspect(f, func(n ast.Node) bool {
-			if m.TimeUse != nil {
-				return false
+			switch n := n.(type) {
+			case *ast.GoStmt, *ast.SelectStmt, *ast.SendStmt, *ast.ChanType:
+				if m.ChanUse == nil {
+					m.ChanUse = n
+				}
+			case ast.Expr:
+				if tv, ok := m.Info.Types[n]; ok && m.ChanUse == nil {
+					if _, ok := tv.Type.Underlying().(*types.Chan); ok {
+						m.ChanUse = n
+					}
+				}
 			}
 			sel, ok := n.(*ast.SelectorExpr)
 			if !ok {
@@ -563,7 +582,7 @@ func (m *Model) findTimeUse() {
 			}
 			if id, ok := sel.X.(*ast.Ident); ok {
 				pkg, ok := m.Info.Uses[id].(*types.PkgName)
-				if ok && pkg.Imported().Path() == "time" && readsClock[sel.Sel.Name] {
+				if ok && pkg.Imported().Path() == "time" && readsClock[sel.Sel.Name] && m.TimeUse == nil {
 					m.TimeUse = sel
 				}
 			}

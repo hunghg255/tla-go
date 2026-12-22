@@ -89,6 +89,7 @@ The documentation is also a website: https://hunghg255.github.io/tla-go/
 - [CLI reference](docs/cli.md): every option, TLC options, exit codes
 - [Go API](docs/api.md): `tlago.Check`, `tlago.Run`, `tlago.TLA`
 - [Logical time](docs/time.md): `time.Now`, `time.Sleep` and deadlines on a clock the checker moves
+- [Channels and goroutines](docs/channels.md): `chan`, `select`, `go`, timers
 - [How it works](docs/how-it-works.md)
 - [Finding bugs](docs/finding-bugs.md): a method for scanning a codebase, alone or with agents
 - [Checking real code](docs/real-code.md): `path.Clean`, `x/mod/semver`, `sony/gobreaker`

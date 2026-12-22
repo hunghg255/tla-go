@@ -40,25 +40,12 @@ func (c *Checker) predicate(decl *ast.FuncDecl, name string) predicate {
 	}
 }
 
-func (c *Checker) fairness() map[int32]model.Fairness {
-	out := map[int32]model.Fairness{}
-	for i, a := range c.m.Actions {
-		if a.Fairness != model.Unfair {
-			out[int32(i)] = a.Fairness
-		}
-	}
-	if c.opts.FairClock {
-		out[-1] = model.WeakFair // the "time passes" steps
-	}
-	return out
-}
-
 // enabledKeys lists the fair keys enabled in a state.
-func (c *Checker) enabledKeys(i int32, fair map[int32]model.Fairness) map[string]model.Fairness {
+func (c *Checker) enabledKeys(i int32) map[string]model.Fairness {
 	out := map[string]model.Fairness{}
 	for _, e := range c.edges[i] {
-		if f, ok := fair[e.action]; ok {
-			out[e.key] = f
+		if e.fair != model.Unfair {
+			out[e.key] = e.fair
 		}
 	}
 	return out
@@ -68,16 +55,15 @@ func (c *Checker) checkProperties() *Result {
 	if len(c.m.Properties) == 0 {
 		return nil
 	}
-	fair := c.fairness()
 	for _, p := range c.m.Properties {
-		if res := c.checkProperty(p, fair); res != nil {
+		if res := c.checkProperty(p); res != nil {
 			return res
 		}
 	}
 	return nil
 }
 
-func (c *Checker) checkProperty(p *model.Property, fair map[int32]model.Fairness) *Result {
+func (c *Checker) checkProperty(p *model.Property) *Result {
 	P := c.predicate(p.Decl, p.Name)
 	n := int32(len(c.states))
 	allowed := make([]bool, n)
@@ -194,12 +180,12 @@ func (c *Checker) checkProperty(p *model.Property, fair map[int32]model.Fairness
 		if needBad && !bad[u] {
 			continue
 		}
-		if len(c.enabledKeys(u, fair)) == 0 {
+		if len(c.enabledKeys(u)) == 0 {
 			consider(&lasso{entry: u, stutter: true})
 		}
 	}
 	for _, comp := range c.sccs(inSet) {
-		if l := c.fairComponent(comp, fair, bad, needBad); l != nil {
+		if l := c.fairComponent(comp, bad, needBad); l != nil {
 			consider(l)
 		}
 	}
@@ -325,7 +311,7 @@ func (c *Checker) sccs(set []bool) [][]int32 {
 }
 
 // fairComponent finds a fair loop inside a component, or returns nil.
-func (c *Checker) fairComponent(comp []int32, fair map[int32]model.Fairness, bad []bool, needBad bool) *lasso {
+func (c *Checker) fairComponent(comp []int32, bad []bool, needBad bool) *lasso {
 	if c.rank != nil {
 		sort.Slice(comp, func(a, b int) bool { return c.rank(comp[a]) < c.rank(comp[b]) })
 	}
@@ -361,7 +347,7 @@ func (c *Checker) fairComponent(comp []int32, fair map[int32]model.Fairness, bad
 	enabledEverywhere := map[string]bool{}
 	first := true
 	for _, v := range comp {
-		keys := c.enabledKeys(v, fair)
+		keys := c.enabledKeys(v)
 		for k, f := range keys {
 			enabledSomewhere[k] = f
 		}
@@ -395,12 +381,12 @@ func (c *Checker) fairComponent(comp []int32, fair map[int32]model.Fairness, bad
 			// Drop the states that enable it and split the rest again.
 			sub := make([]bool, len(c.states))
 			for _, v := range comp {
-				if _, ok := c.enabledKeys(v, fair)[k]; !ok {
+				if _, ok := c.enabledKeys(v)[k]; !ok {
 					sub[v] = true
 				}
 			}
 			for _, part := range c.sccs(sub) {
-				if l := c.fairComponent(part, fair, bad, needBad); l != nil {
+				if l := c.fairComponent(part, bad, needBad); l != nil {
 					return l
 				}
 			}

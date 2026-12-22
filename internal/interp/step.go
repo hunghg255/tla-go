@@ -7,9 +7,10 @@ import (
 	"go/ast"
 	"go/types"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/hunghg255/tla-go/internal/model"
-	"time"
 )
 
 // ---- domains: the values the checker tries ----
@@ -200,6 +201,7 @@ func (in *Interp) InitStates() (out []*State, err error) {
 			s.Globals[v.Index] = c.value(combo[i])
 		}
 		in.globals = s.Globals
+		in.cur = s
 		in.steps = 0
 		in.clock = 0
 		for _, init := range in.m.Info.InitOrder {
@@ -235,18 +237,20 @@ func (in *Interp) declOf(v *model.Var) ast.Node {
 type Step struct {
 	Next   *State
 	Label  string
-	Key    string // the fairness key: the call, without the task number
-	Action int    // the action the step belongs to
+	Key    string         // the fairness key: the call, without the task number
+	Action int            // the action the step belongs to; -1 for time passing and goroutines init started
+	Fair   model.Fairness // the fairness of the step: its action's or its goroutine's
 	Call   *Call
 }
 
 // Call says what a step did: started an action call, or resumed a task.
 type Call struct {
-	Action int
-	Args   []Value
-	TaskID int  // the task the call became or resumed; 0 if it finished at once
-	Resume bool // a resume of task TaskID
-	Tick   bool // time passed; no call
+	Action  int
+	Args    []Value
+	TaskID  int   // the task the call became or resumed; 0 if it finished at once
+	Resume  bool  // a resume of task TaskID
+	Tick    bool  // time passed; no call
+	Choices []int // the ways it went where it could go several (see Branch)
 }
 
 // ErrNotEnabled means the step cannot be taken (a waiting task whose mutex
@@ -267,11 +271,32 @@ func lowestFreeID(tasks []*Task) int {
 	}
 }
 
-// Start calls an action in state s.
-func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err error) {
+// Starts calls an action in state s: one branch per way its select
+// statements can go.
+func (in *Interp) Starts(s *State, action int, args []Value) []Branch {
+	return in.branches(func() (*Step, error) { return in.start(s, action, args) })
+}
+
+// StartWith calls an action with the choices a schedule gives.
+func (in *Interp) StartWith(s *State, action int, args []Value, choices []int) (*Step, error) {
+	return in.with(choices, func() (*Step, error) { return in.start(s, action, args) })
+}
+
+// Resumes continues the i-th task in flight, one branch per way it can go.
+func (in *Interp) Resumes(s *State, i int) []Branch {
+	return in.branches(func() (*Step, error) { return in.resume(s, i) })
+}
+
+// ResumeWith continues the i-th task with the choices a schedule gives.
+func (in *Interp) ResumeWith(s *State, i int, choices []int) (*Step, error) {
+	return in.with(choices, func() (*Step, error) { return in.resume(s, i) })
+}
+
+func (in *Interp) start(s *State, action int, args []Value) (step *Step, err error) {
 	defer catch(&err)
 	next := Clone(s)
 	in.globals = next.Globals
+	in.cur = next
 	in.old = nil
 	in.steps = 0
 	in.clock = s.Clock
@@ -283,26 +308,39 @@ func (in *Interp) Start(s *State, action int, args []Value) (step *Step, err err
 	t := in.newCallTask(a.Decl, nil, c.values(args), a.Decl, nil)
 	t.Action = action
 	t.Args = args
+	t.Fair = a.Fairness
 	label := in.CallLabel(action, args)
 	st, _ := in.run(t, false)
 	if a.MaxCalls > 0 && (st != statusDone || !bytes.Equal(in.Encode(next), in.Encode(s))) {
 		next.Calls[action]++ // only a call that is a step counts
 	}
+	fair := a.Fairness
 	if st == statusDone {
-		return &Step{Next: next, Label: label, Key: label, Action: action, Call: &Call{Action: action, Args: args}}, nil
+		return &Step{Next: next, Label: label, Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args}}, nil
 	}
-	t.ID = lowestFreeID(next.Tasks)
+	if t.ID == 0 { // a call that blocked on a channel has its number already
+		t.ID = lowestFreeID(next.Tasks)
+	}
 	next.Tasks = append(next.Tasks, t)
-	return &Step{Next: next, Label: in.TaskLabel(t), Key: label, Action: action, Call: &Call{Action: action, Args: args, TaskID: t.ID}}, nil
+	return &Step{Next: next, Label: in.TaskLabel(t), Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args, TaskID: t.ID}}, nil
 }
 
-// Resume continues the i-th task in flight.
-func (in *Interp) Resume(s *State, i int) (step *Step, err error) {
+func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 	if w := s.Tasks[i].Waiting; w != nil && w.Held {
 		return nil, ErrNotEnabled
 	}
 	if u := s.Tasks[i].Until; !u.IsZero() && in.Now(s).Before(u) {
 		return nil, ErrNotEnabled // still asleep
+	}
+	if op := s.Tasks[i].Op; op != nil && op.Chosen < 0 {
+		return nil, ErrNotEnabled // blocked on a channel until another step completes it
+	}
+	if s.Tasks[i].Go {
+		defer func() {
+			if r, ok := err.(*Refusal); ok && r.Value != nil {
+				r.Goroutine = true
+			}
+		}()
 	}
 	defer catch(&err)
 	next := Clone(s)
@@ -310,19 +348,23 @@ func (in *Interp) Resume(s *State, i int) (step *Step, err error) {
 	t.Waiting = nil
 	t.Until = time.Time{}
 	in.globals = next.Globals
+	in.cur = next
 	in.old = nil
 	in.steps = 0
 	in.clock = s.Clock
-	call := in.CallLabel(t.Action, t.Args)
-	label := in.m.Actions[t.Action].Name + "() resumes [task " + strconv.Itoa(t.ID) + "]"
-	if len(t.Args) > 0 {
-		label = call + " resumes [task " + strconv.Itoa(t.ID) + "]"
-	}
+	label := in.ResumeLabel(t)
+	key := strings.TrimSuffix(label, " [task "+strconv.Itoa(t.ID)+"]")
+	t.Fresh = false
 	st, _ := in.run(t, false)
 	if st == statusDone {
-		next.Tasks = append(next.Tasks[:i:i], next.Tasks[i+1:]...)
+		for k, x := range next.Tasks {
+			if x == t {
+				next.Tasks = append(next.Tasks[:k:k], next.Tasks[k+1:]...)
+				break
+			}
+		}
 	}
-	return &Step{Next: next, Label: label, Key: call + " resumes", Action: t.Action,
+	return &Step{Next: next, Label: label, Key: key, Action: t.Action, Fair: t.Fair,
 		Call: &Call{Action: t.Action, Args: t.Args, TaskID: t.ID, Resume: true}}, nil
 }
 

@@ -110,6 +110,9 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 	if len(m.Inits) > 0 {
 		g.fail(m.Inits[0], "func init (give the variables their first values with initializers)")
 	}
+	if m.ChanUse != nil {
+		g.fail(m.ChanUse, "channels, select and go statements (they run in the native engine only)")
+	}
 	if m.TimeUse != nil {
 		g.fail(m.TimeUse, "package time (the logical clock runs in the native engine only)")
 	}

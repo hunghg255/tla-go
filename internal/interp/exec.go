@@ -25,6 +25,31 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			return statusDone, in.finish(t, ret, returned)
 		}
 		f := t.Frames[len(t.Frames)-1]
+		if f.Kind == frameRange && f.PC < 0 {
+			// a range over a channel receives at the top of each iteration
+			rs := f.Node.(*ast.RangeStmt)
+			_, val, ok, blocked := in.commit(t, rs, f.Scopes[0], sync, []CommCase{{Ch: f.RangeX.(*ChanObj)}})
+			if blocked {
+				return statusBlocked, nil
+			}
+			if !ok {
+				t.Frames = t.Frames[:len(t.Frames)-1]
+				continue
+			}
+			outer := f.Scopes[0]
+			body := &Scope{Parent: outer}
+			f.Scopes, f.PC = []*Scope{outer, body}, 0
+			if rs.Key != nil {
+				if rs.Tok == token.DEFINE {
+					if id := rs.Key.(*ast.Ident); id.Name != "_" {
+						body.define(id.Name, copyValue(val))
+					}
+				} else {
+					in.store(rs.Key, body, val)
+				}
+			}
+			continue
+		}
 		stmts := f.stmts()
 		if f.PC >= len(stmts) {
 			in.endOfBlock(t)
@@ -38,6 +63,24 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			s = l.Stmt
 		}
 		sc := f.body()
+		if isComm(s) {
+			if _, ok := s.(*ast.SelectStmt); !ok {
+				in.noCalls(s)
+			}
+			chosen, val, ok, blocked := in.commit(t, s, sc, sync, nil)
+			if blocked {
+				return statusBlocked, nil
+			}
+			f.PC++
+			switch s := s.(type) {
+			case *ast.SelectStmt:
+				in.selectClause(t, s, sc, label, chosen, val, ok)
+			case *ast.SendStmt:
+			default:
+				in.storeRecv(s, sc, val, ok)
+			}
+			continue
+		}
 		switch s := s.(type) {
 		case *ast.ExprStmt:
 			if call, ok := ast.Unparen(s.X).(*ast.CallExpr); ok {
@@ -131,15 +174,14 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			in.branch(t, s)
 		case *ast.DeferStmt:
 			fn := in.resolve(s.Call, sc)
-			if fn.kind == callBuiltin {
+			if fn.kind == callBuiltin && fn.name != "close" {
 				in.unsupported(s, "deferring the builtin %s", fn.name)
 			}
 			t.Defers = append(t.Defers, &Deferred{Call: s.Call, Fn: fn, Args: in.args(s.Call, sc)})
 			f.PC++
 		case *ast.GoStmt:
-			in.unsupported(s, "go statements; make each concurrent call an action and use tla.Yield")
-		case *ast.SendStmt, *ast.SelectStmt:
-			in.unsupported(s, "channels")
+			in.spawn(s, sc, t)
+			f.PC++
 		case *ast.TypeSwitchStmt:
 			in.unsupported(s, "type switches")
 		default:
@@ -427,6 +469,8 @@ func (in *Interp) rangeStmt(t *Task, s *ast.RangeStmt, sc *Scope, label string) 
 		for _, e := range xv.SortedEntries() {
 			f.RangeKeys = append(f.RangeKeys, e.Key)
 		}
+	case *ChanObj:
+		f.RangeX = xv
 	case Nil:
 		return
 	default:
@@ -438,6 +482,10 @@ func (in *Interp) rangeStmt(t *Task, s *ast.RangeStmt, sc *Scope, label string) 
 
 // nextRange moves a range loop to its next item, or ends it.
 func (in *Interp) nextRange(t *Task, f *Frame) {
+	if _, ok := f.RangeX.(*ChanObj); ok {
+		f.PC = -1 // receive the next value first
+		return
+	}
 	s := f.Node.(*ast.RangeStmt)
 	for {
 		f.Idx++
@@ -593,4 +641,14 @@ func (in *Interp) decl(s *ast.DeclStmt, sc *Scope) {
 			}
 		}
 	}
+}
+
+// isComm reports whether a statement is a channel operation: a send, a
+// select, or a statement made of one receive.
+func isComm(s ast.Stmt) bool {
+	switch s.(type) {
+	case *ast.SendStmt, *ast.SelectStmt:
+		return true
+	}
+	return recvExpr(s) != nil
 }

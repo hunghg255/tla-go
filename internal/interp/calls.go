@@ -97,6 +97,10 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 			}
 		}
 		decl := in.m.Funcs[method]
+		if decl == nil && isTimerPtr(sel.Recv()) {
+			named := recvType.(*types.Named)
+			return &callable{kind: callLib, name: "time." + named.Obj().Name() + "." + method.Name(), recv: in.eval(f.X, sc)}
+		}
 		if decl == nil && method.Pkg() != nil && method.Pkg().Path() == "time" {
 			if named, ok := recvType.(*types.Named); ok {
 				return &callable{kind: callLib, name: "time." + named.Obj().Name() + "." + method.Name(), recv: in.receiver(call, f, sel, sc)}
@@ -307,6 +311,10 @@ func (in *Interp) invoke(call *ast.CallExpr, fn *callable, args []Value) Value {
 	case callLit:
 		return in.callFunc(call, fn.lit, nil, args, fn.env)
 	case callBuiltin:
+		if fn.name == "close" { // defer close(ch)
+			in.closeChan(call, args[0])
+			return Tuple{}
+		}
 		in.unsupported(call, "deferring the builtin %s", fn.name)
 	}
 	return nil
@@ -386,6 +394,7 @@ func (in *Interp) callFunc(call ast.Node, fn ast.Node, recv Value, args []Value,
 func (in *Interp) CallRule(decl *ast.FuncDecl, s, old *State) (v Value, err error) {
 	defer catch(&err)
 	in.globals = s.Globals
+	in.cur = nil // a rule reads the state; it does not send, receive or start goroutines
 	in.clock = s.Clock
 	in.old, in.oldClock = nil, 0
 	if old != nil {
@@ -519,6 +528,14 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 				return int64(0)
 			}
 			return int64(len(v.Entries))
+		case *ChanObj:
+			if v == nil || v.Timer != nil { // a timer's channel has no buffer (Go 1.23)
+				return int64(0)
+			}
+			if name == "cap" {
+				return int64(v.Cap)
+			}
+			return int64(len(v.Buf))
 		}
 	case "append":
 		s, ok := in.eval(call.Args[0], sc).(SliceVal)
@@ -558,6 +575,9 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 			}
 		}
 		return out
+	case "close":
+		in.closeChan(call, in.eval(call.Args[0], sc))
+		return Tuple{}
 	case "delete":
 		m, _ := in.eval(call.Args[0], sc).(*MapObj)
 		if m != nil {
@@ -583,7 +603,10 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		t := in.m.Info.Types[call.Args[0]].Type
 		switch u := t.Underlying().(type) {
 		case *types.Map:
+			in.checkMapKey(u.Key(), call)
 			return newMap()
+		case *types.Chan:
+			return in.makeChan(call, u, sc)
 		case *types.Slice:
 			n := 0
 			if len(call.Args) > 1 {
@@ -667,6 +690,9 @@ func sliceOfStrings(ss []string) SliceVal {
 }
 
 func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
+	if v, ok := in.timerLibrary(call, name, a); ok {
+		return v
+	}
 	if v, ok := in.timeLibrary(call, name, a); ok {
 		return v
 	}

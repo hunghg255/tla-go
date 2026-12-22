@@ -198,12 +198,13 @@ A panic matches when `errors.Is(value, ErrInsufficient)`, so
 
 ## Not supported yet
 
-- `go` statements, channels, `select`, `sync.WaitGroup`, `sync.Cond`: make
-  each concurrent call an action and mark its pauses with `tla.Yield`.
+- `sync.WaitGroup`, `sync.Cond`, `sync.RWMutex`: use channels
+  ([Channels and goroutines](channels.md)), or make each concurrent call
+  an action and mark its pauses with `tla.Yield`.
 - Fault injection (tla-py's `tla.environment`, `--max-faults`): model a
   failure as an action or as a parameter that chooses the outcome.
-- Timers and `context.WithTimeout`: they need channels. `time.Now` and
-  `time.Sleep` run on a logical clock ([Logical time](time.md)).
+- `context` and `time.AfterFunc`. Timers, `time.Now` and `time.Sleep` run
+  on a logical clock ([Logical time](time.md), [timers](channels.md#timers)).
 - Checking code in other packages of your module: copy the function into
   the model, or write the model in the package itself.
 

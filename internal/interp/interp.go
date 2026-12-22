@@ -38,6 +38,14 @@ type Interp struct {
 	free     map[*ast.FuncLit][]string // freeVars, worked out once per literal
 	clock    int                       // the clock of the state being run
 	oldClock int                       // and of the state before the step, for tla.Old
+
+	cur *State // the state a step is building: goroutines and blocked calls live in it
+
+	// the choices of the step being run (see choose)
+	choices   []int
+	choicePos int
+	arity     []int
+	fixed     bool
 }
 
 // New makes an interpreter for a model.
@@ -80,8 +88,9 @@ func (e *RuntimeError) Error() string { return e.Pos + ": " + e.Msg }
 // Refusal is a panic the model raised itself, or a false tla.Assume. The
 // call is refused, as if it never happened.
 type Refusal struct {
-	Pos, Msg string
-	Value    Value // what was passed to panic; nil for tla.Assume
+	Pos, Msg  string
+	Value     Value // what was passed to panic; nil for tla.Assume
+	Goroutine bool  // the panic is in a goroutine: it crashes the program, as in Go
 }
 
 func (e *Refusal) Error() string { return e.Pos + ": panic: " + e.Msg }
@@ -109,6 +118,8 @@ func catch(err *error) {
 			*err = e
 		case *Unsupported:
 			*err = e
+		case *ChoiceNeeded:
+			*err = e
 		default:
 			panic(r)
 		}
@@ -132,7 +143,7 @@ func (in *Interp) typed(v Value, t types.Type, at ast.Node) Value {
 		return v
 	}
 	switch t.Underlying().(type) {
-	case *types.Slice, *types.Map, *types.Pointer:
+	case *types.Slice, *types.Map, *types.Pointer, *types.Chan:
 		return in.Zero(t, at)
 	}
 	return v
@@ -157,6 +168,9 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	}
 	if model.IsTime(t) {
 		return TimeVal{}
+	}
+	if isTimerPtr(t) {
+		return TimerVal{}
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
@@ -188,6 +202,8 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 		return SliceVal{}
 	case *types.Map:
 		return (*MapObj)(nil)
+	case *types.Chan:
+		return (*ChanObj)(nil)
 	case *types.Pointer:
 		return PtrVal{}
 	case *types.Interface, *types.Signature:
@@ -390,6 +406,9 @@ func (in *Interp) unary(e *ast.UnaryExpr, sc *Scope) Value {
 			in.unsupported(e, "pointers to values other than structs")
 		}
 		return PtrVal{Target: sv}
+	}
+	if e.Op == token.ARROW {
+		in.unsupported(e, "a receive inside an expression; receive in a statement of its own (v := <-ch, v, ok := <-ch) or a select case")
 	}
 	v := in.eval(e.X, sc)
 	t := in.typeOf(e)
@@ -617,6 +636,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		}
 		return SliceVal{Arr: &ArrayObj{Elems: elems}, Len: len(elems), Cap: len(elems)}
 	case *types.Map:
+		in.checkMapKey(u.Key(), e)
 		m := newMap()
 		for _, elt := range e.Elts {
 			kv := elt.(*ast.KeyValueExpr)
@@ -652,6 +672,12 @@ func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
 }
 
 func (in *Interp) field(at ast.Node, v Value, idx int) Value {
+	if tv, ok := v.(TimerVal); ok && idx == 0 { // t.C
+		if tv.Ch == nil {
+			in.runtimeErr(at, "invalid memory address or nil pointer dereference")
+		}
+		return tv.Ch
+	}
 	if p, ok := v.(PtrVal); ok {
 		if p.Target == nil {
 			in.runtimeErr(at, "invalid memory address or nil pointer dereference")
@@ -856,3 +882,24 @@ func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
 }
 
 func itoa(i int) string { return strconv.Itoa(i) }
+
+// isTimerPtr reports whether t is *time.Timer or *time.Ticker.
+func isTimerPtr(t types.Type) bool {
+	p, ok := t.(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := p.Elem().(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "time" {
+		return false
+	}
+	return named.Obj().Name() == "Timer" || named.Obj().Name() == "Ticker"
+}
+
+// checkMapKey refuses map keys tla-go cannot order the same way in every
+// state: channels and timers are compared by identity.
+func (in *Interp) checkMapKey(key types.Type, at ast.Node) {
+	if _, ok := key.Underlying().(*types.Chan); ok || isTimerPtr(key) {
+		in.unsupported(at, "channels and timers as map keys")
+	}
+}

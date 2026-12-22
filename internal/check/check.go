@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
-	"strconv"
 	"strings"
 	"time"
 
@@ -85,10 +84,10 @@ type Result struct {
 }
 
 type edge struct {
-	to     int32
-	action int32
-	key    string
-	label  string
+	to    int32
+	fair  model.Fairness // of the step: its action's, its goroutine's, or the clock's
+	key   string
+	label string
 }
 
 // Checker runs one model check.
@@ -316,7 +315,7 @@ func (c *Checker) run() *Result {
 			if err != nil {
 				return c.stepError(i, err, curAction)
 			}
-			if len(step.Next.Tasks) > c.opts.MaxTasks {
+			if callsInFlight(step.Next) > c.opts.MaxTasks {
 				return nil
 			}
 			if c.fingerprint(step.Next) == sfp {
@@ -355,7 +354,11 @@ func (c *Checker) run() *Result {
 				}
 			}
 			j, isNew := c.add(step.Next, i, step.Label)
-			c.edges[i] = append(c.edges[i], edge{to: j, action: int32(step.Action), key: step.Key, label: step.Label})
+			fair := step.Fair
+			if step.Call.Tick && c.opts.FairClock {
+				fair = model.WeakFair
+			}
+			c.edges[i] = append(c.edges[i], edge{to: j, fair: fair, key: step.Key, label: step.Label})
 			if isNew {
 				if res := c.checkRules(j); res != nil {
 					return res
@@ -371,9 +374,13 @@ func (c *Checker) run() *Result {
 			res.Queue = len(queue) - head - 1
 			if (res.Kind == RuntimeError || res.Kind == Panicked) && len(res.Trace) > 0 && res.Trace[len(res.Trace)-1].State == s {
 				res.FailedCall = call
-				res.FailedLabel = c.in.CallLabel(call.Action, call.Args)
-				if call.Resume {
-					res.FailedLabel += " resumes [task " + strconv.Itoa(call.TaskID) + "]"
+				switch {
+				case call.Resume:
+					res.FailedLabel = c.in.ResumeLabel(s.Tasks[taskIndex(s, call.TaskID)])
+				case call.Tick:
+					res.FailedLabel = "time passes"
+				default:
+					res.FailedLabel = c.in.CallLabel(call.Action, call.Args)
 				}
 			}
 			return res
@@ -381,25 +388,34 @@ func (c *Checker) run() *Result {
 		for a := range c.m.Actions {
 			curAction = a
 			for _, args := range combos[a] {
-				if res := try(c.in.Start(s, a, args)); res != nil {
-					return failed(res, &interp.Call{Action: a, Args: args})
+				for _, b := range c.in.Starts(s, a, args) {
+					if res := try(b.Step, b.Err); res != nil {
+						return failed(res, &interp.Call{Action: a, Args: args, Choices: b.Choices})
+					}
 				}
 			}
 		}
 		for t, task := range s.Tasks {
 			curAction = task.Action
-			if res := try(c.in.Resume(s, t)); res != nil {
-				return failed(res, &interp.Call{Action: task.Action, Args: task.Args, TaskID: task.ID, Resume: true})
+			for _, b := range c.in.Resumes(s, t) {
+				if res := try(b.Step, b.Err); res != nil {
+					return failed(res, &interp.Call{Action: task.Action, Args: task.Args, TaskID: task.ID, Resume: true, Choices: b.Choices})
+				}
 			}
 		}
 		curAction = -1
-		if res := try(c.in.Tick(s)); res != nil {
-			return res
+		for _, b := range c.in.Ticks(s) {
+			if res := try(b.Step, b.Err); res != nil {
+				return failed(res, &interp.Call{Tick: true, Choices: b.Choices})
+			}
 		}
 		if enabled == 0 && c.opts.CheckDeadlock {
 			res := c.result(Deadlock, "", "Deadlock reached.", c.trace(i))
 			res.Queue = len(queue) - head - 1
 			for _, t := range s.Tasks {
+				if t.Op != nil && t.Op.Chosen < 0 {
+					res.Notes = append(res.Notes, fmt.Sprintf("%s is %s at line %d.", c.in.TaskLabel(t), c.in.Blocked(t), t.Line))
+				}
 				if !t.Until.IsZero() {
 					res.Notes = append(res.Notes, fmt.Sprintf("%s sleeps until %s, past the end of the clock (%d steps of %s): this deadlock may only be the clock's limit; raise --max-clock-steps or --clock-step.",
 						c.in.TaskLabel(t), interp.FormatTime(t.Until), c.in.MaxClockSteps(), c.in.ClockStep()))
@@ -422,6 +438,9 @@ func (c *Checker) stepError(i int32, err error, action int) *Result {
 	}
 	var refusal *interp.Refusal
 	if errors.As(err, &refusal) {
+		if refusal.Goroutine {
+			return c.result(Panicked, "", "A goroutine panicked: "+err.Error(), c.trace(i))
+		}
 		if !c.opts.StrictPanics || c.expected(c.states[i], refusal, action) {
 			return nil
 		}
@@ -437,7 +456,10 @@ func (c *Checker) expected(s *interp.State, r *interp.Refusal, action int) bool 
 	if r.Value == nil {
 		return true // tla.Assume
 	}
-	names := append(append([]string{}, c.opts.Expect...), c.m.Actions[action].Expected...)
+	names := append([]string{}, c.opts.Expect...)
+	if action >= 0 {
+		names = append(names, c.m.Actions[action].Expected...)
+	}
 	for _, n := range names {
 		if idx := c.m.VarNamed(n); idx >= 0 && interp.ErrorIs(r.Value, s.Globals[idx]) {
 			return true
@@ -498,8 +520,14 @@ func FormatState(m *model.Model, in *interp.Interp, s *interp.State) string {
 	}
 	for _, t := range s.Tasks {
 		how := "paused"
+		if t.Go && t.Fresh {
+			how = "not started"
+		}
 		if t.Waiting != nil {
 			how = "waiting for a mutex"
+		}
+		if t.Op != nil {
+			how = in.Blocked(t)
 		}
 		if !t.Until.IsZero() {
 			how = "in time.Sleep until " + interp.FormatTime(t.Until) + ","
@@ -512,4 +540,26 @@ func FormatState(m *model.Model, in *interp.Interp, s *interp.State) string {
 		}
 	}
 	return b.String()
+}
+
+// callsInFlight counts the action calls in flight, which --max-tasks
+// bounds; goroutines are not counted, since a model starts only the ones
+// its code starts.
+func callsInFlight(s *interp.State) int {
+	n := 0
+	for _, t := range s.Tasks {
+		if !t.Go {
+			n++
+		}
+	}
+	return n
+}
+
+func taskIndex(s *interp.State, id int) int {
+	for i, t := range s.Tasks {
+		if t.ID == id {
+			return i
+		}
+	}
+	return -1
 }

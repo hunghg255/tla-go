@@ -41,7 +41,7 @@ var groups = []struct {
 	Name  string
 	Pages []string
 }{
-	{"Start", []string{"quickstart", "models", "properties", "concurrency", "time"}},
+	{"Start", []string{"quickstart", "models", "properties", "concurrency", "channels", "time"}},
 	{"Reference", []string{"go-support", "cli", "api", "how-it-works"}},
 	{"In practice", []string{"finding-bugs", "real-code", "coding-agents", "parity"}},
 }

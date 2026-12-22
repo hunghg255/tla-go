@@ -38,6 +38,9 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 	if len(res.Trace) == 0 {
 		return Outcome{Skipped: true, Reason: "there is no trace"}
 	}
+	if m.ChanUse != nil {
+		return Outcome{Skipped: true, Reason: "the model uses channels or goroutines (" + m.Pos(m.ChanUse.Pos()) + "), whose scheduling a replay cannot steer"}
+	}
 	for _, st := range res.Trace {
 		for _, t := range st.State.Tasks {
 			if t.Waiting != nil {

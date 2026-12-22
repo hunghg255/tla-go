@@ -32,11 +32,14 @@ done; unticked ones are the roadmap, most valuable first in each section.
       into the model. Plan: load the module with `golang.org/x/tools/go/packages`
       and run imported functions in the interpreter, with their package
       variables as state.
-- [ ] **Goroutines, channels, `select`, `sync.WaitGroup`, `sync.RWMutex`,
-      `sync.Cond`** inside a step, scheduled by tla-go (tla-py runs
+- [x] **Goroutines, channels, `select`** scheduled by tla-go (tla-py runs
       `create_task`, `gather`, `TaskGroup`, `Queue`, `Event` on an event
-      loop it controls). Plan: tasks spawned by `go` join `tasks`;
-      channel operations are pause points.
+      loop it controls): a `go` statement starts a task, a channel
+      operation that can't complete blocks it, as in Go's runtime; every
+      ready `select` case is tried (`choosing` in schedules); `//tla:fair`
+      on a goroutine's function. Native engine only; no replay. See
+      [channels.md](channels.md).
+- [ ] `sync.WaitGroup`, `sync.RWMutex`, `sync.Cond`, `context`.
 - [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.
@@ -48,9 +51,10 @@ done; unticked ones are the roadmap, most valuable first in each section.
       schedules; the replay runs the compiled code on the same clock.
       gobreaker is now checked verbatim. Native engine only. See
       [time.md](time.md).
-- [ ] Timers (`time.After`, `time.NewTimer`, `context.WithTimeout`): they
-      need channels and `select`. Deterministic `rand` and `uuid` (tla-py)
-      are not there either.
+- [x] Timers (`time.After`, `NewTimer`, `NewTicker`, `Tick`, `Stop`,
+      `Reset`) with Go 1.23 semantics, on the logical clock.
+- [ ] `time.AfterFunc`, `context.WithTimeout`. Deterministic `rand` and
+      `uuid` (tla-py) are not there either.
 - [x] Function values and closures (variables captured by reference,
       per-iteration loop variables), with `slices.SortFunc`, `sort.Slice`
       and their stable forms running Go's own sort. Native engine only.

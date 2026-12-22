@@ -51,13 +51,29 @@ func (in *Interp) Now(s *State) time.Time {
 	return Epoch.Add(time.Duration(s.Clock) * in.opts.ClockStep)
 }
 
-// Tick lets time pass in s: the clock moves one step.
-func (in *Interp) Tick(s *State) (*Step, error) {
+// Ticks lets time pass in s, once per order in which timers that expire
+// together can fire.
+func (in *Interp) Ticks(s *State) []Branch {
+	return in.branches(func() (*Step, error) { return in.passTime(s) })
+}
+
+// TickWith lets time pass with the choices a schedule gives.
+func (in *Interp) TickWith(s *State, choices []int) (*Step, error) {
+	return in.with(choices, func() (*Step, error) { return in.passTime(s) })
+}
+
+// passTime moves the clock one step, and fires the timers that expired for
+// the calls blocked on them.
+func (in *Interp) passTime(s *State) (step *Step, err error) {
 	if in.m.TimeUse == nil || s.Clock >= in.opts.MaxClockSteps {
 		return nil, ErrNotEnabled
 	}
+	defer catch(&err)
 	next := Clone(s)
 	next.Clock++
+	in.globals, in.cur, in.old, in.steps = next.Globals, next, nil, 0
+	in.clock = next.Clock
+	in.fireTimers(in.now())
 	label := "time passes to " + FormatTime(in.Now(next))
 	return &Step{Next: next, Label: label, Key: "time passes", Action: -1, Call: &Call{Tick: true}}, nil
 }

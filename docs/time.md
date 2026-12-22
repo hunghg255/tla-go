@@ -108,8 +108,10 @@ The methods are the time package's own, run on the clock's times, so they
 give exactly what the compiled code gives. A `Duration` is an integer of
 nanoseconds and prints as one (`2000000000`).
 
-Not yet: timers and channels (`time.After`, `time.Tick`, `time.NewTimer`,
-`context.WithTimeout`, which need channels and `select`), `time.Unix` and
+Timers (`time.After`, `NewTimer`, `NewTicker`, `Tick`, `Stop`, `Reset`)
+run on the same clock: see [Timers](channels.md#timers).
+
+Not yet: `time.AfterFunc`, `context.WithTimeout`, `time.Unix` and
 `time.Date` (they depend on the local time zone), `AddDate`, `Format` and
 `Parse`, `Local` and `In`. Each stops the check and names the line. The TLA+
 translator takes durations, which are ints, but not the clock or
