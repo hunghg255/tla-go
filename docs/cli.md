@@ -29,7 +29,7 @@ and exits with the first code that isn't 0.
 | Option | Meaning |
 | --- | --- |
 | `--max-states N` | Stop after N distinct states (default 1,000,000; exit 2: the search is incomplete) |
-| `--max-tasks N` | Calls in flight at once, paused at `tla.Yield` or a mutex (default 2) |
+| `--max-tasks N` | Action calls in flight at once, paused at `tla.Yield`, a mutex or a channel (default 2); goroutines are not counted |
 | `--check-deadlock` | Fail on a state where no action changes anything (exit 11) |
 | `--strict-panics`, `--crashes` | Fail on panics the model raises itself too, not only Go runtime errors |
 | `--expect ErrX` | With `--strict-panics`, a panic carrying the error variable `ErrX` (`errors.Is`) refuses the call; repeat it for more |
@@ -41,7 +41,7 @@ and exits with the first code that isn't 0.
 | `--fair-clock` | Time passing is weakly fair: for properties, a behavior does not stop while time can still pass |
 | `--engine native\|tlc` | `native` (default) runs the Go model in tla-go's interpreter; `tlc` translates it to TLA+, checks it with TLC and cross-checks with `native` |
 | `--no-cross-check` | With `--engine tlc`, print TLC's output and verdict without running the native engine |
-| `--replay SCHEDULE` | Run one schedule (the `Replay it:` line of a violation) instead of the search; see [Concurrency](concurrency.md#run-one-schedule---replay) |
+| `--replay SCHEDULE` | Run one schedule (the `Replay it:` line of a violation) instead of the search; see [Concurrency](concurrency.md#run-one-schedule---replay). A step that chose among ready `select` cases or timers ends `choosing N...` ([Channels](channels.md#schedules)) |
 | `--no-replay` | Don't run a counterexample on the compiled Go code |
 | `--emit-tla DIR` | Write the TLA+ module and its config (`TlaGoModel.tla`, `TlaGoModel.cfg`) to DIR |
 | `--frame` | Print the outline of the model's TLA+ (variables, initial state, actions with their argument sets, rules) before the check |

@@ -23,3 +23,6 @@ jobs:
         env:
           TLA_GO_TLC_TESTS: "1"
         run: go test -count=1 ./...
+      - name: Build the website
+        working-directory: site
+        run: go vet . && go run . -root .. -out ../_site

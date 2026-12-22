@@ -1,0 +1,88 @@
+.play { height: 100vh; height: 100dvh; display: flex; flex-direction: column; }
+.play main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.play .top { padding-block: 0.7rem; }
+.sr { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); }
+
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem 1rem; padding: 0.6rem clamp(1rem, 4vw, 3rem); border-bottom: 1px solid var(--rule); font-size: 0.95rem; }
+.bar .grow { flex: 1; }
+.bar button, .bar select, .bar input[type="number"], .replay button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; padding: 0.35rem 0.75rem; }
+.bar button, .replay button { cursor: pointer; }
+.bar button:hover, .bar select:hover { border-color: var(--state); }
+.bar .primary { background: var(--state); border-color: var(--state); color: var(--paper); font-weight: 500; }
+.bar button:disabled { opacity: 0.5; cursor: default; }
+.bar kbd { font: 400 0.8rem var(--mono); margin-left: 0.4rem; }
+.options { position: relative; }
+.options summary { cursor: pointer; }
+.options > div { position: absolute; z-index: 5; top: 2.1rem; left: 0; display: grid; gap: 0.7rem; width: 18rem; padding: 1rem; background: var(--surface); border: 1px solid var(--rule); border-radius: 8px; box-shadow: 0 8px 24px rgb(10 30 45 / 0.16); }
+.options label:has(input[type="number"]) { display: flex; justify-content: space-between; align-items: center; }
+.options input[type="number"] { width: 7rem; }
+
+.work { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.editor { min-width: 0; overflow: auto; background: var(--surface); border-right: 1px solid var(--rule); }
+.editor:focus-within { box-shadow: inset 0 0 0 2px var(--state); }
+.lines { display: flex; min-height: 100%; width: max-content; min-width: 100%; padding: 1rem 0; }
+.lines pre, .lines textarea { font: 400 0.9rem/1.6 var(--mono); tab-size: 4; margin: 0; }
+#gutter { position: sticky; left: 0; z-index: 1; background: var(--surface); color: var(--muted); text-align: right; user-select: none; padding: 0 0.9rem 0 1rem; }
+#gutter span { display: block; padding: 0 0.3rem; border-radius: 3px; }
+#gutter .here { background: var(--state); color: var(--paper); }
+.layers { position: relative; flex: 1; }
+#paint { min-height: 100%; padding-right: 1.5rem; white-space: pre; }
+#source { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; resize: none; overflow: hidden; background: none; color: transparent; caret-color: var(--ink); white-space: pre; outline: 0; }
+
+.result { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.tabs { display: flex; gap: 0.3rem; padding: 0.4rem 1rem 0; border-bottom: 1px solid var(--rule); }
+.tabs button { font: inherit; font-size: 0.95rem; color: var(--muted); background: none; border: 0; border-bottom: 2px solid transparent; padding: 0.4rem 0.7rem 0.5rem; cursor: pointer; }
+.tabs button:hover { color: var(--ink); }
+.tabs [aria-selected="true"] { color: var(--ink); font-weight: 500; border-bottom-color: var(--state); }
+#status { margin: 0; padding: 0.65rem 1.7rem; font-weight: 500; overflow-wrap: anywhere; border-bottom: 1px solid var(--rule); }
+#status.ok { color: var(--ok); }
+#status.bad { color: var(--bad); background: var(--bad-soft); }
+#status.warn { background: var(--code-bg); }
+[role="tabpanel"] { flex: 1; min-height: 0; overflow: auto; }
+[role="tabpanel"] > pre { margin: 0; padding: 1rem 1.7rem; font-size: 0.85rem; line-height: 1.55; }
+#trace > pre { white-space: pre-wrap; }
+.hint { margin: 0; padding: 1rem 1.7rem 0; color: var(--muted); max-width: 65ch; }
+
+.play .states { font-family: var(--mono); font-size: 0.86rem; padding-left: 2.9rem; }
+.play .states::before { left: 1.95rem; }
+.play .state { animation: none; }
+.play .state::before { left: -1.23rem; }
+.state button { font: inherit; text-align: left; color: var(--ink); background: none; border: 0; border-radius: 4px; padding: 0.1rem 0.4rem; margin-left: -0.4rem; cursor: pointer; }
+.state button:hover, .state button[aria-pressed="true"] { background: var(--state-soft); }
+.state button .n { color: var(--state); font-weight: 500; }
+.state.broken button .n { color: var(--bad); }
+.state dd { overflow-wrap: anywhere; }
+.end { margin: 0 1.7rem 1rem; font-weight: 500; color: var(--bad); }
+.play .replay { margin: 0.4rem 1.7rem 1.6rem; animation: none; color: var(--muted); }
+.play .replay p { margin: 0 0 0.5rem; }
+.command { display: flex; gap: 0.6rem; align-items: start; }
+.command code { flex: 1; white-space: pre-wrap; color: var(--ink); padding: 0.5rem 0.7rem; }
+
+#graph { touch-action: pan-x pan-y; }
+#graph svg { display: block; }
+.zoom { position: sticky; top: 0; left: 0; width: 100%; z-index: 1; display: flex; justify-content: flex-end; gap: 0.3rem; pointer-events: none; }
+.zoom button { flex: none; pointer-events: auto; height: 2.4rem; min-width: 2.4rem; margin: 0.5rem 0 0; font: inherit; font-size: 0.95rem; color: var(--ink); background: var(--surface); border: 1px solid var(--rule); border-radius: 6px; cursor: pointer; }
+.zoom button:last-child { padding: 0 0.7rem; margin-right: 0.6rem; }
+.zoom button:hover { border-color: var(--state); }
+.node rect { fill: var(--surface); stroke: var(--rule); stroke-width: 1.5; }
+.node text, .edge text { font: 400 12px var(--mono); fill: var(--ink); }
+.node .call { fill: var(--muted); }
+.node.path rect { stroke: var(--state); }
+.node.broken rect { stroke: var(--bad); fill: var(--bad-soft); }
+.node.on rect { stroke-width: 3.5; }
+.edge path { fill: none; stroke: var(--muted); stroke-width: 1.3; opacity: 0.75; }
+.edge text { fill: var(--muted); font-size: 11px; paint-order: stroke; stroke: var(--paper); stroke-width: 4px; }
+.edge:hover path { stroke: var(--state); stroke-width: 2.5; opacity: 1; }
+.edge.bad path { stroke: var(--bad); stroke-width: 2; opacity: 1; }
+.edge.bad text { fill: var(--bad); }
+.tip { fill: var(--muted); }
+.tip-bad { fill: var(--bad); }
+
+@media (max-width: 56rem) {
+  .play { height: auto; }
+  .work { grid-template-columns: minmax(0, 1fr); }
+  .editor { border-right: 0; border-bottom: 1px solid var(--rule); max-height: 60vh; }
+  .result { min-height: 60vh; }
+  #graph { flex: none; height: 75vh; height: 75svh; }
+  .bar kbd { display: none; }
+}

@@ -75,7 +75,7 @@ does both (`--engine tlc`, and the replay after each violation).
 Each `Step` has the `Action` that led to it (`""` for the initial state),
 the `Label` the trace prints, the `State` (each variable's value, formatted
 as the trace prints it), the `Tasks` in flight and, for a model that reads
-the clock, its's `Time` (`start+2s`). A step where time passes
+the clock, its `Time` (`start+2s`). A step where time passes
 has `Action` `""` and a `Label` such as `time passes to start+2s`.
 
 ## `Run`

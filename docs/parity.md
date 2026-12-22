@@ -32,11 +32,21 @@ done; unticked ones are the roadmap, most valuable first in each section.
       into the model. Plan: load the module with `golang.org/x/tools/go/packages`
       and run imported functions in the interpreter, with their package
       variables as state.
-- [ ] **Goroutines, channels, `select`, `sync.WaitGroup`, `sync.RWMutex`,
-      `sync.Cond`** inside a step, scheduled by tla-go (tla-py runs
+- [x] **Goroutines, channels, `select`** scheduled by tla-go (tla-py runs
       `create_task`, `gather`, `TaskGroup`, `Queue`, `Event` on an event
-      loop it controls). Plan: tasks spawned by `go` join `tasks`;
-      channel operations are pause points.
+      loop it controls): a `go` statement starts a task, a channel
+      operation that can't complete blocks it, as in Go's runtime; every
+      ready `select` case is tried (`choosing` in schedules); `//tla:fair`
+      on a goroutine's function. Native engine only; no replay. See
+      [channels.md](channels.md).
+- [x] `sync.WaitGroup` (`Add`, `Done`, `Wait`, `Go`), with Go's panics
+      for a negative counter and for reuse before `Wait` returns.
+- [x] `sync.RWMutex` (`RLock`, `RUnlock`, `Lock`, `Unlock`, `TryLock`,
+      `TryRLock`) with Go's writer preference; replayed on the compiled
+      code when no call in the trace is blocked.
+- [x] Embedded `sync.Mutex`, `RWMutex` and `WaitGroup`, pointers to them,
+      and copies of them as separate locks.
+- [ ] `sync.Cond`, `context`.
 - [ ] **Fault injection and stand-ins** (tla-py's `tla.environment`,
       `tla.bind`, `tla.state`, `tla.peek`, `--max-faults`): every call on a
       declared interface value may pause and fail before or after it runs.
@@ -48,9 +58,10 @@ done; unticked ones are the roadmap, most valuable first in each section.
       schedules; the replay runs the compiled code on the same clock.
       gobreaker is now checked verbatim. Native engine only. See
       [time.md](time.md).
-- [ ] Timers (`time.After`, `time.NewTimer`, `context.WithTimeout`): they
-      need channels and `select`. Deterministic `rand` and `uuid` (tla-py)
-      are not there either.
+- [x] Timers (`time.After`, `NewTimer`, `NewTicker`, `Tick`, `Stop`,
+      `Reset`) with Go 1.23 semantics, on the logical clock.
+- [ ] `time.AfterFunc`, `context.WithTimeout`. Deterministic `rand` and
+      `uuid` (tla-py) are not there either.
 - [x] Function values and closures (variables captured by reference,
       per-iteration loop variables), with `slices.SortFunc`, `sort.Slice`
       and their stable forms running Go's own sort. Native engine only.
@@ -97,6 +108,11 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] Docs for people (`docs/`) and for language models (`docs/llms.txt`),
       agent skills (`skills/tla-go`, `skills/finding-bugs`), prompts
       ([Coding agents](coding-agents.md))
+- [x] A playground that runs the checker in the browser (WebAssembly), with
+      the trace, the state graph and the TLA+ translation, as tla-ts has.
+      The replay needs the Go compiler, so it runs only on your computer.
+- [x] The website and the documents in English and Vietnamese (`docs/vi`).
+- [x] The interpreter is fuzzed against the Go compiler.
 - [x] CI: `go vet`, `gofmt`, tests, and TLC agreement on every model
 - [ ] Prove TLA+ modules with TLAPM (`tla-go tlapm Module.tla`; tla-py and
       tla-ts both have it). Low value for Go users; wrap a pinned TLAPM
@@ -108,9 +124,8 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [ ] A statechart of the checked states (tla-ts's `statechart.ts`
       skill): `--dump-graph` to DOT or Mermaid.
 - [ ] Releases: tagged versions, a CHANGELOG, a Docker image, a LICENSE
-      (to be chosen by the owner), a docs site, a catalogue of bugs found
+      (to be chosen by the owner), a catalogue of bugs found
       in real Go packages (tla-py's `bugs/`).
 
-Out of scope: a browser playground (tla-ts runs in the browser), and
-TLA+-level features of tla-ts that re-implement TLC (tla-go uses TLC
-itself).
+Out of scope: TLA+-level features of tla-ts that re-implement TLC (tla-go
+uses TLC itself).

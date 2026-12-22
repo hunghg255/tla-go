@@ -38,8 +38,14 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 	if len(res.Trace) == 0 {
 		return Outcome{Skipped: true, Reason: "there is no trace"}
 	}
+	if m.ChanUse != nil {
+		return Outcome{Skipped: true, Reason: "the model uses channels, goroutines or WaitGroups (" + m.Pos(m.ChanUse.Pos()) + "), whose scheduling a replay cannot steer"}
+	}
 	for _, st := range res.Trace {
 		for _, t := range st.State.Tasks {
+			if t.Op != nil {
+				return Outcome{Skipped: true, Reason: "a call in the trace blocks in package sync, which a replay cannot pause"}
+			}
 			if t.Waiting != nil {
 				return Outcome{Skipped: true, Reason: "a call in the trace waits for a mutex, which a replay cannot pause"}
 			}
@@ -274,7 +280,7 @@ func harness(m *model.Model, in *interp.Interp, res *check.Result) (string, erro
 func goLiteral(v interp.Value, t types.Type, qual types.Qualifier) (string, error) {
 	tname := types.TypeString(t, qual)
 	switch v := v.(type) {
-	case int64:
+	case int64, uint64:
 		return fmt.Sprintf("%s(%d)", tname, v), nil
 	case float64:
 		return fmt.Sprintf("%s(%v)", tname, v), nil
@@ -533,6 +539,7 @@ func tlaRule(name string, f func() bool) {
 
 var tlaErrorType = reflect.TypeOf((*error)(nil)).Elem()
 var tlaMutexType = reflect.TypeOf(sync.Mutex{})
+var tlaRWMutexType = reflect.TypeOf(sync.RWMutex{})
 
 func tlaFormat(p any) string {
 	var b strings.Builder
@@ -541,6 +548,32 @@ func tlaFormat(p any) string {
 }
 
 var tlaEpoch = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// tlaPath holds the pointers, maps and slices being printed: a value that
+// leads back to itself prints "..." there.
+var tlaPath []any
+
+type tlaRef struct {
+	t   reflect.Type
+	p   uintptr
+	len int
+}
+
+func tlaInside(b *strings.Builder, v reflect.Value, print func()) {
+	key := tlaRef{t: v.Type(), p: v.Pointer()}
+	if v.Kind() == reflect.Slice {
+		key.len = v.Len()
+	}
+	for _, k := range tlaPath {
+		if k == key {
+			b.WriteString("...")
+			return
+		}
+	}
+	tlaPath = append(tlaPath, key)
+	print()
+	tlaPath = tlaPath[:len(tlaPath)-1]
+}
 
 func tlaFmt(b *strings.Builder, v reflect.Value) {
 	if v.Type() == reflect.TypeOf(time.Time{}) {
@@ -565,6 +598,32 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		}
 		return
 	}
+	if v.Type() == tlaRWMutexType {
+		// sync.RWMutex's own counters, read as the interpreter prints them
+		const maxReaders = 1 << 30
+		rc := int(v.FieldByName("readerCount").FieldByName("v").Int())
+		wait := int(v.FieldByName("readerWait").FieldByName("v").Int())
+		held := rc < 0
+		if held {
+			rc += maxReaders
+		}
+		readers := strconv.Itoa(rc) + " readers"
+		if rc == 1 {
+			readers = "1 reader"
+		}
+		// A replayed trace has no blocked call, so no reader waits.
+		switch {
+		case held && wait == 0:
+			b.WriteString("write-locked")
+		case held:
+			b.WriteString("rwmutex(" + readers + ", a writer waiting)")
+		case rc > 0:
+			b.WriteString("rwmutex(" + readers + ")")
+		default:
+			b.WriteString("unlocked")
+		}
+		return
+	}
 	switch v.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		b.WriteString(strconv.FormatInt(v.Int(), 10))
@@ -586,9 +645,13 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			b.WriteString("nil")
 			return
 		}
-		tlaList(b, v)
+		b.WriteString("[")
+		tlaInside(b, v, func() { tlaList(b, v) })
+		b.WriteString("]")
 	case reflect.Array:
+		b.WriteString("[")
 		tlaList(b, v)
+		b.WriteString("]")
 	case reflect.Map:
 		if v.IsNil() {
 			b.WriteString("nil")
@@ -597,14 +660,18 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		keys := v.MapKeys()
 		sort.Slice(keys, func(i, j int) bool { return tlaLess(keys[i], keys[j]) })
 		b.WriteString("{")
-		for i, k := range keys {
-			if i > 0 {
-				b.WriteString(", ")
+		tlaInside(b, v, func() {
+			for i, k := range keys {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				tlaFmt(b, k)
+				b.WriteString(": ")
+				e := reflect.New(v.Type().Elem()).Elem() // addressable, to read locks and unexported fields
+				e.Set(v.MapIndex(k))
+				tlaFmt(b, e)
 			}
-			tlaFmt(b, k)
-			b.WriteString(": ")
-			tlaFmt(b, v.MapIndex(k))
-		}
+		})
 		b.WriteString("}")
 	case reflect.Struct:
 		b.WriteString(v.Type().Name())
@@ -628,7 +695,7 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			return
 		}
 		b.WriteString("&")
-		tlaFmt(b, v.Elem())
+		tlaInside(b, v, func() { tlaFmt(b, v.Elem()) })
 	case reflect.Interface:
 		if v.IsNil() {
 			b.WriteString("nil")
@@ -667,14 +734,12 @@ func tlaFuncName(name string) string {
 }
 
 func tlaList(b *strings.Builder, v reflect.Value) {
-	b.WriteString("[")
 	for i := 0; i < v.Len(); i++ {
 		if i > 0 {
 			b.WriteString(", ")
 		}
 		tlaFmt(b, v.Index(i))
 	}
-	b.WriteString("]")
 }
 
 func tlaLess(a, b reflect.Value) bool {

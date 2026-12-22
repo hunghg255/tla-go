@@ -24,15 +24,19 @@ never guesses. `tla-go --explain` lists what is checked.
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.Unwrap`, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
-| `sync` | `Mutex.Lock`, `Unlock`, `TryLock` on package-level mutexes and mutex fields |
+| `sync` | `Mutex`, `RWMutex` and `WaitGroup`: variables, fields, embedded fields and pointers |
 | `tla` | `Yield`, `Assume`, `Old` |
 
 Semantics to know:
 
-- **Slices are values in the state.** Two states that differ only in a
-  slice's capacity or backing array are one state; an empty slice is the
-  same as `nil` and prints as `nil`. Within one step, slices share their
-  backing array exactly as in Go (`append` within capacity included).
+- **Slices share their array as in Go**, across steps too: `append` within
+  capacity overwrites what another slice shows. Capacity grows as the Go
+  runtime grows it. But capacity is not part of a state's identity, and
+  neither is `nil` against empty (both print as `nil`): when two ways lead
+  to states that differ only there, tla-go goes on from the first.
+- **`fmt` prints what Go prints**, `String` and `Error` methods included.
+  It stops with `unsupported` where Go prints an address (a pointer inside
+  a struct), and at `%T`, `%p` and `%#v`.
 - **Aliasing is kept.** Two names for one map or one struct (through a
   pointer) see each other's changes, across steps too.
 - **Maps are iterated in key order**, not at random. A bug that needs
@@ -54,21 +58,41 @@ Semantics to know:
   Two states differ when their functions differ, or their closures
   captured different variables or values.
 
-Not supported yet: goroutines (`go`), channels, `select`, library
+- **Channels, `select`, `go` statements, `sync.WaitGroup` and timers**
+  run as Go's runtime and package sync run them, in every order the goroutines can run
+  ([Channels and goroutines](channels.md)). Native engine only.
+
+`sync.RWMutex` runs too, with Go's writer preference
+([Concurrency](concurrency.md#syncrwmutex)).
+
+Locks and wait groups work as variables, struct fields, embedded fields
+and through pointers.
+
+The Go spec leaves one order open: in `n += f()` or `n + f()`, where `f`
+changes `n`, tla-go reads `n` first, and the Go compiler usually calls `f`
+first. Write `d := f(); n += d` to fix the order.
+
+The native engine is fuzzed against the Go compiler: random programs run
+on both, and every variable must agree after every step
+([How it works](how-it-works.md#checked-against-the-compiler)).
+
+Not supported yet: `sync.Cond`,
+`context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set
 of every function to try), interfaces other than `error` (and type
 switches and assertions), generics (generic functions are skipped),
 `goto`, calls to packages other than those listed above (including your
-own packages), `sync.WaitGroup`, `sync.RWMutex`, timers and the rest of
-`time` beyond the clock (below), `math/rand`.
+own packages), the rest of `time` beyond the clock and timers (below),
+`math/rand`.
 
 ## Time
 
 `time.Now`, `Since`, `Until`, `Sleep`, `time.Time` and `time.Duration`
 run on a logical clock that tla-go moves: see [Logical time](time.md). The
-methods of `Time` and `Duration` are the time package's own. `time.After`,
-timers, `time.Unix`, `time.Date`, `AddDate`, `Format` and `Parse` are not
+methods of `Time` and `Duration` are the time package's own. Timers
+(`time.After`, `NewTimer`, `NewTicker`) run on the same clock.
+`time.Unix`, `time.Date`, `AddDate`, `Format` and `Parse` are not
 supported yet. The TLA+ translator takes durations (they are ints) but not
 the clock or `time.Time`.
 
@@ -77,7 +101,8 @@ the clock or `time.Time`.
 The translator covers what the native engine does, except:
 
 - floating-point numbers, ordering of strings, ranging over a string,
-  three-index slices;
+  three-index slices, slices that share an array (they are values there);
+  integers above the largest `int64`;
 - pointers, except a method's pointer receiver (translated as an alias of
   the variable it points to);
 - `defer`, except `defer mu.Unlock()` in an action's own body;

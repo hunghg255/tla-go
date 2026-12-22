@@ -13,6 +13,8 @@ conventions, the same TLC-style output, the same exit codes, and an
 optional cross-check against [TLC](https://github.com/tlaplus/tlaplus), the
 TLA+ model checker.
 
+Try it in the browser: [the playground](https://hunghg255.github.io/tla-go/playground.html).
+
 ```bash
 go install github.com/hunghg255/tla-go/cmd/tla-go@latest
 ```
@@ -78,6 +80,9 @@ Replayed on the compiled Go code: it reaches the same states.
 
 ## Documentation
 
+The documentation is also a website: https://hunghg255.github.io/tla-go/
+(tiếng Việt: https://hunghg255.github.io/tla-go/vi/, [docs/vi](docs/vi/quickstart.md))
+
 - [Quickstart](docs/quickstart.md)
 - [Writing models](docs/models.md): state, actions, rules, values, directives
 - [Properties](docs/properties.md): "eventually", fairness, step rules, constraints
@@ -86,6 +91,7 @@ Replayed on the compiled Go code: it reaches the same states.
 - [CLI reference](docs/cli.md): every option, TLC options, exit codes
 - [Go API](docs/api.md): `tlago.Check`, `tlago.Run`, `tlago.TLA`
 - [Logical time](docs/time.md): `time.Now`, `time.Sleep` and deadlines on a clock the checker moves
+- [Channels and goroutines](docs/channels.md): `chan`, `select`, `go`, `sync.WaitGroup`, timers
 - [How it works](docs/how-it-works.md)
 - [Finding bugs](docs/finding-bugs.md): a method for scanning a codebase, alone or with agents
 - [Checking real code](docs/real-code.md): `path.Clean`, `x/mod/semver`, `sony/gobreaker`

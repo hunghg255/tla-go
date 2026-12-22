@@ -25,6 +25,31 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			return statusDone, in.finish(t, ret, returned)
 		}
 		f := t.Frames[len(t.Frames)-1]
+		if f.Kind == frameRange && f.PC < 0 {
+			// a range over a channel receives at the top of each iteration
+			rs := f.Node.(*ast.RangeStmt)
+			_, val, ok, blocked := in.commit(t, rs, f.Scopes[0], sync, []CommCase{{Ch: f.RangeX.(*ChanObj)}})
+			if blocked {
+				return statusBlocked, nil
+			}
+			if !ok {
+				t.Frames = t.Frames[:len(t.Frames)-1]
+				continue
+			}
+			outer := f.Scopes[0]
+			body := &Scope{Parent: outer}
+			f.Scopes, f.PC = []*Scope{outer, body}, 0
+			if rs.Key != nil {
+				if rs.Tok == token.DEFINE {
+					if id := rs.Key.(*ast.Ident); id.Name != "_" {
+						body.define(id.Name, copyValue(val))
+					}
+				} else {
+					in.store(rs.Key, body, val)
+				}
+			}
+			continue
+		}
 		stmts := f.stmts()
 		if f.PC >= len(stmts) {
 			in.endOfBlock(t)
@@ -38,6 +63,24 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			s = l.Stmt
 		}
 		sc := f.body()
+		if isComm(s) {
+			if _, ok := s.(*ast.SelectStmt); !ok {
+				in.noCalls(s)
+			}
+			chosen, val, ok, blocked := in.commit(t, s, sc, sync, nil)
+			if blocked {
+				return statusBlocked, nil
+			}
+			f.PC++
+			switch s := s.(type) {
+			case *ast.SelectStmt:
+				in.selectClause(t, s, sc, label, chosen, val, ok)
+			case *ast.SendStmt:
+			default:
+				in.storeRecv(s, sc, val, ok)
+			}
+			continue
+		}
 		switch s := s.(type) {
 		case *ast.ExprStmt:
 			if call, ok := ast.Unparen(s.X).(*ast.CallExpr); ok {
@@ -48,6 +91,19 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					f.PC++
 					t.Line = in.m.Fset.Position(s.Pos()).Line
 					return statusYielded, nil
+				}
+				if sel, what := in.blockingSync(call); sel != nil {
+					obj := t.On // a call that was blocked keeps the lock it evaluated
+					t.On = nil
+					if obj == nil {
+						obj = in.syncObj(call, sel, in.m.Info.Selections[sel], sc)
+					}
+					if in.syncStmt(t, s, what, obj, sync) {
+						t.On = obj
+						return statusBlocked, nil
+					}
+					f.PC++
+					continue
 				}
 				if in.isTimeSleep(call) {
 					until, pauses := in.sleepUntil(call, sc)
@@ -62,22 +118,6 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					t.Until = until
 					return statusYielded, nil
 				}
-				if _, isType := in.m.Info.Types[call.Fun]; !isType || !in.m.Info.Types[call.Fun].IsType() {
-					if fn := in.resolveIfMutex(call, sc); fn != nil && fn.kind == callMutexLock {
-						mu := fn.recv.(*MutexObj)
-						if mu.Held {
-							if sync {
-								in.unsupported(s, "a mutex.Lock() that waits outside an action's own statements (in a helper or a rule)")
-							}
-							t.Waiting = mu
-							t.Line = in.m.Fset.Position(s.Pos()).Line
-							return statusBlocked, nil
-						}
-						mu.Held = true
-						f.PC++
-						continue
-					}
-				}
 			}
 			in.evalMulti(s.X, sc)
 			f.PC++
@@ -85,16 +125,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			in.assign(s, sc)
 			f.PC++
 		case *ast.IncDecStmt:
-			v := in.eval(s.X, sc)
-			op := token.ADD
-			if s.Tok == token.DEC {
-				op = token.SUB
-			}
-			var one Value = int64(1)
-			if _, ok := v.(float64); ok {
-				one = float64(1)
-			}
-			in.store(s.X, sc, in.binop(s, op, v, one, in.typeOf(s.X), in.typeOf(s.X)))
+			in.incDec(s, sc)
 			f.PC++
 		case *ast.DeclStmt:
 			in.decl(s, sc)
@@ -131,15 +162,14 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			in.branch(t, s)
 		case *ast.DeferStmt:
 			fn := in.resolve(s.Call, sc)
-			if fn.kind == callBuiltin {
+			if fn.kind == callBuiltin && fn.name != "close" {
 				in.unsupported(s, "deferring the builtin %s", fn.name)
 			}
 			t.Defers = append(t.Defers, &Deferred{Call: s.Call, Fn: fn, Args: in.args(s.Call, sc)})
 			f.PC++
 		case *ast.GoStmt:
-			in.unsupported(s, "go statements; make each concurrent call an action and use tla.Yield")
-		case *ast.SendStmt, *ast.SelectStmt:
-			in.unsupported(s, "channels")
+			in.spawn(s, sc)
+			f.PC++
 		case *ast.TypeSwitchStmt:
 			in.unsupported(s, "type switches")
 		default:
@@ -148,41 +178,18 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 	}
 }
 
-// resolveIfMutex resolves a call only when it is a method of sync.Mutex.
-func (in *Interp) resolveIfMutex(call *ast.CallExpr, sc *Scope) *callable {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
-	if !ok {
-		return nil
-	}
-	s := in.m.Info.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal {
-		return nil
-	}
-	recv := s.Recv()
-	if p, ok := recv.(*types.Pointer); ok {
-		recv = p.Elem()
-	}
-	if !isMutexType(recv) {
-		return nil
-	}
-	return in.resolve(call, sc)
-}
-
-func isMutexType(t types.Type) bool {
-	named, ok := t.(*types.Named)
-	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync" && named.Obj().Name() == "Mutex"
-}
-
 func (in *Interp) returnValues(t *Task, s *ast.ReturnStmt, sc *Scope) Tuple {
 	if len(s.Results) == 0 {
 		return nil
 	}
 	var vals Tuple
 	if len(s.Results) == 1 {
-		if tup, ok := in.evalMulti(s.Results[0], sc).(Tuple); ok {
+		// evaluated once: the call in return f() has effects
+		v := in.evalMulti(s.Results[0], sc)
+		if tup, ok := v.(Tuple); ok {
 			vals = tup
 		} else {
-			vals = Tuple{copyValue(in.eval(s.Results[0], sc))}
+			vals = Tuple{copyValue(v)}
 		}
 	} else {
 		for _, r := range s.Results {
@@ -386,7 +393,7 @@ func (in *Interp) switchStmt(t *Task, s *ast.SwitchStmt, sc *Scope, label string
 				if in.evalBool(e, init) {
 					chosen = i
 				}
-			} else if equalValues(tag, in.eval(e, init)) {
+			} else if in.binop(e, token.EQL, tag, in.eval(e, init), in.typeOf(s.Tag), nil).(bool) {
 				chosen = i
 			}
 			if chosen >= 0 {
@@ -427,6 +434,8 @@ func (in *Interp) rangeStmt(t *Task, s *ast.RangeStmt, sc *Scope, label string) 
 		for _, e := range xv.SortedEntries() {
 			f.RangeKeys = append(f.RangeKeys, e.Key)
 		}
+	case *ChanObj:
+		f.RangeX = xv
 	case Nil:
 		return
 	default:
@@ -438,6 +447,10 @@ func (in *Interp) rangeStmt(t *Task, s *ast.RangeStmt, sc *Scope, label string) 
 
 // nextRange moves a range loop to its next item, or ends it.
 func (in *Interp) nextRange(t *Task, f *Frame) {
+	if _, ok := f.RangeX.(*ChanObj); ok {
+		f.PC = -1 // receive the next value first
+		return
+	}
 	s := f.Node.(*ast.RangeStmt)
 	for {
 		f.Idx++
@@ -504,12 +517,7 @@ func (in *Interp) simple(s ast.Stmt, sc *Scope) {
 	case *ast.AssignStmt:
 		in.assign(s, sc)
 	case *ast.IncDecStmt:
-		v := in.eval(s.X, sc)
-		op := token.ADD
-		if s.Tok == token.DEC {
-			op = token.SUB
-		}
-		in.store(s.X, sc, in.binop(s, op, v, int64(1), in.typeOf(s.X), in.typeOf(s.X)))
+		in.incDec(s, sc)
 	case *ast.ExprStmt:
 		in.evalMulti(s.X, sc)
 	case *ast.DeclStmt:
@@ -528,10 +536,15 @@ var opAssign = map[token.Token]token.Token{
 
 func (in *Interp) assign(s *ast.AssignStmt, sc *Scope) {
 	if op, ok := opAssign[s.Tok]; ok {
-		cur := in.eval(s.Lhs[0], sc)
-		v := in.binop(s, op, cur, in.eval(s.Rhs[0], sc), in.typeOf(s.Lhs[0]), in.typeOf(s.Lhs[0]))
-		in.store(s.Lhs[0], sc, v)
+		in.update(s, s.Lhs[0], sc, op, func(Value) Value { return in.eval(s.Rhs[0], sc) })
 		return
+	}
+	places := make([]func(Value), len(s.Lhs))
+	for i, l := range s.Lhs {
+		if id, ok := l.(*ast.Ident); ok && s.Tok == token.DEFINE && (id.Name == "_" || in.m.Info.Defs[id] != nil) {
+			continue // a new variable
+		}
+		places[i] = in.place(l, sc)
 	}
 	var vals []Value
 	if len(s.Lhs) > 1 && len(s.Rhs) == 1 {
@@ -563,8 +576,21 @@ func (in *Interp) assign(s *ast.AssignStmt, sc *Scope) {
 				continue
 			}
 		}
-		in.store(l, sc, vals[i])
+		places[i](vals[i])
 	}
+}
+
+func (in *Interp) incDec(s *ast.IncDecStmt, sc *Scope) {
+	op := token.ADD
+	if s.Tok == token.DEC {
+		op = token.SUB
+	}
+	in.update(s, s.X, sc, op, func(cur Value) Value {
+		if _, ok := cur.(float64); ok {
+			return float64(1)
+		}
+		return int64(1)
+	})
 }
 
 func (in *Interp) decl(s *ast.DeclStmt, sc *Scope) {
@@ -593,4 +619,14 @@ func (in *Interp) decl(s *ast.DeclStmt, sc *Scope) {
 			}
 		}
 	}
+}
+
+// isComm reports whether a statement is a channel operation: a send, a
+// select, or a statement made of one receive.
+func isComm(s ast.Stmt) bool {
+	switch s.(type) {
+	case *ast.SendStmt, *ast.SelectStmt:
+		return true
+	}
+	return recvExpr(s) != nil
 }

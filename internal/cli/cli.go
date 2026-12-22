@@ -33,7 +33,7 @@ every state. tla.Yield() marks where another call may run in between.
 
 Options:
   --max-states N      stop after N distinct states (default 1000000; exit 2)
-  --max-tasks N       calls in flight at once, at tla.Yield or a mutex (default 2)
+  --max-tasks N       action calls in flight at once, paused or blocked (default 2)
   --check-deadlock    fail on a state where no action changes anything
   --strict-panics     fail on panics the model raises itself, too
   --crashes           the same as --strict-panics: report any panic, even

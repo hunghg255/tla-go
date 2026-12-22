@@ -37,15 +37,22 @@ func (c *Checker) Schedule(res *Result) string {
 		}
 	}
 	write := func(call *interp.Call) {
-		if call.Tick {
-			parts = append(parts, "tick")
-			return
+		var p string
+		switch {
+		case call.Tick:
+			p = "tick"
+		case call.Resume:
+			p = "resume " + strconv.Itoa(call.TaskID)
+		default:
+			p = c.in.CallLabel(call.Action, call.Args)
 		}
-		if call.Resume {
-			parts = append(parts, "resume "+strconv.Itoa(call.TaskID))
-		} else {
-			parts = append(parts, c.in.CallLabel(call.Action, call.Args))
+		if len(call.Choices) > 0 {
+			p += " choosing"
+			for _, k := range call.Choices {
+				p += " " + strconv.Itoa(k)
+			}
 		}
+		parts = append(parts, p)
 	}
 	for _, st := range res.Trace[1:] {
 		if st.Call == nil {
@@ -105,9 +112,21 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 		var err error
 		var call *interp.Call
 		var label string
+		var choices []int
+		if k := strings.LastIndex(text, " choosing"); k >= 0 && !strings.Contains(text[k:], ")") {
+			for _, f := range strings.Fields(text[k+len(" choosing"):]) {
+				v, convErr := strconv.Atoi(f)
+				if convErr != nil || v < 0 {
+					return nil, fmt.Errorf("step %d (%s): write \"choosing\" and numbers from 0", n+1, text)
+				}
+				choices = append(choices, v)
+			}
+			text = strings.TrimSpace(text[:k])
+		}
 		if text == "tick" {
 			call = &interp.Call{Tick: true}
-			step, err = c.in.Tick(s)
+			label = "time passes"
+			step, err = c.in.TickWith(s, choices)
 			if err == nil {
 				label = step.Label
 			}
@@ -116,8 +135,8 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 			for t, task := range s.Tasks {
 				if convErr == nil && task.ID == id {
 					call = &interp.Call{Action: task.Action, Args: task.Args, TaskID: id, Resume: true}
-					label = c.in.CallLabel(task.Action, task.Args) + " resumes [task " + strconv.Itoa(id) + "]"
-					step, err = c.in.Resume(s, t)
+					label = c.in.ResumeLabel(task)
+					step, err = c.in.ResumeWith(s, t, choices)
 				}
 			}
 			if call == nil {
@@ -131,7 +150,12 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 			}
 			call = &interp.Call{Action: action, Args: args}
 			label = c.in.CallLabel(action, args)
-			step, err = c.in.Start(s, action, args)
+			step, err = c.in.StartWith(s, action, args, choices)
+		}
+		call.Choices = choices
+		var needed *interp.ChoiceNeeded
+		if errors.As(err, &needed) {
+			return nil, fmt.Errorf("step %d (%s): %v", n+1, text, err)
 		}
 		if errors.Is(err, interp.ErrNotEnabled) {
 			skip(n, text, "it is not possible here")
@@ -152,7 +176,7 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 			skip(n, text, "it changes nothing")
 			continue
 		}
-		if len(step.Next.Tasks) > c.opts.MaxTasks {
+		if callsInFlight(step.Next) > c.opts.MaxTasks {
 			return nil, fmt.Errorf("step %d (%s) puts more than %d calls in flight (--max-tasks)", n+1, text, c.opts.MaxTasks)
 		}
 		c.pendingCall = step.Call

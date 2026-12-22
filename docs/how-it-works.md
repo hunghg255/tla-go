@@ -43,8 +43,9 @@ flowchart LR
 A state is the value of every package-level variable plus the calls in
 flight. tla-go writes it as canonical bytes: objects are numbered in the
 order they are first reached, so where an object sits in memory doesn't
-matter, but which names share an object does. Slices are compacted between
-steps, so a slice's capacity is not part of the state. The fingerprint is
+matter, but which names share an object does. Slices keep
+sharing an array between steps, and which ones overlap counts, but a
+slice's spare capacity is not part of the bytes. The fingerprint is
 FNV-128 of those bytes.
 
 A call that changes nothing (no variable, no task) is not a step: that is
@@ -66,6 +67,24 @@ it, or stutters. TLC checks the same formula (`<>P`, `[]<>P`, `<>[]P`,
 A test checks one order of calls that you thought of. tla-go checks every
 order, including the ones you'd never think to write: two requests
 overlapping, a retry after a failure, a write landing after a pause.
+
+## Checked against the compiler
+
+A counterexample is replayed on the compiled code, but a model that passes
+has no trace to replay. So the interpreter is also fuzzed:
+`TestFuzzAgainstGo` writes random Go programs, runs them in the
+interpreter and compiled, and compares every variable after every step. A
+difference is shrunk to a few lines. A small batch runs with the tests. To
+run more:
+
+```bash
+TLA_GO_FUZZ=50 TLA_GO_FUZZ_SEED=1000 go test -run Fuzz -timeout 30m ./internal/replay
+```
+
+The programs cover the sequential language: integers, floats, strings,
+structs, arrays, slices, maps, pointers, closures, methods, `defer`,
+loops, `switch`, `fmt`, and calls paused at `tla.Yield`. They do not cover
+channels, goroutines or package sync, whose order Go itself does not fix.
 
 ## Limits
 
