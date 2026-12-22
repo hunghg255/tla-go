@@ -78,6 +78,9 @@ Replayed on the compiled Go code: it reaches the same states.
 
 ## Documentation
 
+The documentation is also a website: https://hunghg255.github.io/tla-go/
+
+
 - [Quickstart](docs/quickstart.md)
 - [Writing models](docs/models.md): state, actions, rules, values, directives
 - [Properties](docs/properties.md): "eventually", fairness, step rules, constraints

@@ -12,6 +12,7 @@ Go API, `tla/` the package models import, and `internal/` the engine:
 | `internal/tlc` | Finds or downloads the pinned TLC jar, runs TLC, parses its verdict |
 | `internal/replay` | Runs a trace on the compiled Go code and compares every state |
 | `internal/cli` | The command line |
+| `site/` | Builds the website from `docs/` (its own module; published by `.github/workflows/pages.yml`) |
 
 ## Rules
 
