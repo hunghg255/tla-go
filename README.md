@@ -13,6 +13,8 @@ conventions, the same TLC-style output, the same exit codes, and an
 optional cross-check against [TLC](https://github.com/tlaplus/tlaplus), the
 TLA+ model checker.
 
+Try it in the browser: [the playground](https://hunghg255.github.io/tla-go/playground.html).
+
 ```bash
 go install github.com/hunghg255/tla-go/cmd/tla-go@latest
 ```

@@ -148,6 +148,8 @@ code, pre { font-family: var(--mono); font-size: 0.88em; tab-size: 4; }
 .lang-text pre { background: var(--surface); border: 1px solid var(--rule); }
 .install pre { padding-right: 5rem; font-size: 0.9rem; }
 .copy { position: absolute; top: 0.5rem; right: 0.5rem; font: 500 0.78rem var(--sans); color: var(--muted); background: var(--surface); border: 1px solid var(--rule); border-radius: 5px; padding: 0.25rem 0.6rem; cursor: pointer; }
+a.copy { text-decoration: none; }
+.lang-go:has(a.copy) pre { padding-top: 2.8rem; }
 .copy:hover { color: var(--state); border-color: var(--state); }
 .kw { color: var(--state); font-weight: 500; }
 .str { color: var(--ok); }
@@ -183,5 +185,8 @@ code, pre { font-family: var(--mono); font-size: 0.88em; tab-size: 4; }
   .article { padding-top: 1.2rem; }
   .steps ol, .facts dl, .groups { grid-template-columns: minmax(0, 1fr); gap: 1.6rem; }
   .top nav { gap: 1rem; }
+  .top nav a[href$="llms.txt"] { display: none; }
+  .mark { white-space: nowrap; }
+  .mark-dot { flex: none; }
 }
 `

@@ -108,6 +108,10 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] Docs for people (`docs/`) and for language models (`docs/llms.txt`),
       agent skills (`skills/tla-go`, `skills/finding-bugs`), prompts
       ([Coding agents](coding-agents.md))
+- [x] A playground that runs the checker in the browser (WebAssembly), with
+      the trace, the state graph and the TLA+ translation, as tla-ts has.
+      The replay needs the Go compiler, so it runs only on your computer.
+- [x] The interpreter is fuzzed against the Go compiler.
 - [x] CI: `go vet`, `gofmt`, tests, and TLC agreement on every model
 - [ ] Prove TLA+ modules with TLAPM (`tla-go tlapm Module.tla`; tla-py and
       tla-ts both have it). Low value for Go users; wrap a pinned TLAPM

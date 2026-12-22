@@ -1,6 +1,8 @@
 # Quickstart
 
-Check your first Go model in five minutes.
+Check your first Go model in five minutes. To try one without installing
+anything, open the [playground](https://hunghg255.github.io/tla-go/playground.html):
+it runs the checker in your browser.
 
 ## Install
 

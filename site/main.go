@@ -143,7 +143,7 @@ func build(root, out string) error {
 			return err
 		}
 	}
-	return nil
+	return buildPlayground(root, out)
 }
 
 // faviconSVG is two states and the step between them, the second one red.
@@ -283,6 +283,9 @@ func codeBlock(lang, code string) string {
 	copyBtn := ""
 	if lang == "bash" || lang == "sh" {
 		copyBtn = `<button class="copy" type="button" aria-label="Copy the command">Copy</button>`
+	}
+	if lang == "go" && isModel(code) {
+		copyBtn = fmt.Sprintf(`<a class="copy" href="../playground.html#code=%s">Open in the playground</a>`, shareCode(code))
 	}
 	return fmt.Sprintf(`<div class="code lang-%s">%s<pre><code>%s</code></pre></div>`, html.EscapeString(lang), copyBtn, body)
 }

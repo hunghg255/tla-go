@@ -177,6 +177,13 @@ func Old[T any](value T) T { return value }
 func SetScheduler(hook func()) {}
 `
 
+// StdImporter gives the types of the standard library's packages, from
+// their source. The website's playground, which has no Go installation,
+// sets one that reads export data.
+var StdImporter = func(fset *token.FileSet) types.Importer {
+	return importer.ForCompiler(fset, "source", nil)
+}
+
 type modelImporter struct {
 	fset     *token.FileSet
 	fallback types.Importer
@@ -213,7 +220,7 @@ func (m *Model) typeCheck() error {
 	}
 	var errs []string
 	conf := types.Config{
-		Importer: &modelImporter{fset: m.Fset, fallback: importer.ForCompiler(m.Fset, "source", nil)},
+		Importer: &modelImporter{fset: m.Fset, fallback: StdImporter(m.Fset)},
 		Error: func(err error) {
 			if len(errs) < 10 {
 				errs = append(errs, err.Error())

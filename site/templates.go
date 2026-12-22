@@ -29,6 +29,7 @@ const headerHTML = `{{define "header"}}<header class="top">
   <a class="mark" href="{{.Base}}index.html"><span class="mark-dot"></span>tla-go</a>
   <nav aria-label="Site">
     <a href="{{.Base}}docs/quickstart.html">Docs</a>
+    <a href="{{.Base}}playground.html">Playground</a>
     <a href="{{.Base}}llms.txt">llms.txt</a>
     <a href="{{.Repo}}">GitHub</a>
   </nav>
@@ -55,7 +56,7 @@ var homeTmpl = template.Must(template.New("home").Funcs(funcs).Parse(headHTML + 
     <h1>Find the interleaving that breaks your Go code.</h1>
     <p class="lede">tla-go runs a plain Go file under a model checker. It calls every exported function with every argument, in every order, pauses calls where another may run, and checks your rules in every state. When a rule breaks, you get the shortest trace, and that trace runs again on the compiled code.</p>
     <div class="code lang-bash install"><button class="copy" type="button" aria-label="Copy the command">Copy</button><pre><code>go install github.com/hunghg255/tla-go/cmd/tla-go@latest</code></pre></div>
-    <p class="links"><a class="button" href="docs/quickstart.html">Read the quickstart</a> <a href="docs/models.html">How to write a model</a></p>
+    <p class="links"><a class="button" href="playground.html">Try it in the playground</a> <a href="docs/quickstart.html">Read the quickstart</a></p>
   </div>
   <figure class="demo" aria-label="A check of {{.Hero.File}} that finds a lost update">
     <div class="pane source">
@@ -141,6 +142,64 @@ var docTmpl = template.Must(template.New("doc").Funcs(funcs).Parse(headHTML + he
   </aside>{{end}}
 </div>
 {{template "footer" (dict "Base" "../" "Repo" .Repo)}}
+</body>
+</html>`))
+
+var playTmpl = template.Must(template.New("playground").Funcs(funcs).Parse(headHTML + headerHTML + `<!doctype html>
+<html lang="en">
+<head>
+{{template "head" ""}}
+<title>Playground · tla-go</title>
+<meta name="description" content="Write a Go model and check it in the browser: the shortest trace to a bug, the state graph and the TLA+ translation.">
+<link rel="stylesheet" href="playground.css">
+</head>
+<body class="play">
+{{template "header" (dict "Base" "" "Repo" .Repo)}}
+<main>
+  <h1 class="sr">Playground</h1>
+  <div class="bar">
+    <label>Example <select id="example">{{range .Examples}}<option value="{{.File}}">{{.Title}}</option>{{end}}</select></label>
+    <details class="options">
+      <summary>Options</summary>
+      <div>
+        <label>Calls in flight <input id="max-tasks" type="number" min="1" max="6" value="2"></label>
+        <label>Most states <input id="max-states" type="number" min="1" max="1000000" value="50000"></label>
+        <label><input id="deadlock" type="checkbox"> Report deadlocks</label>
+        <label><input id="crashes" type="checkbox"> Report every panic</label>
+      </div>
+    </details>
+    <span class="grow"></span>
+    <button id="share" type="button">Copy link</button>
+    <button id="run" type="button" class="primary">Check <kbd>Ctrl Enter</kbd></button>
+  </div>
+  <div class="work">
+    <section class="editor" aria-label="Model">
+      <div class="lines">
+        <pre id="gutter" aria-hidden="true"></pre>
+        <div class="layers">
+          <pre id="paint" aria-hidden="true"></pre>
+          <textarea id="source" aria-label="Go source of the model" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" aria-describedby="keys"></textarea>
+        </div>
+      </div>
+      <p id="keys" class="sr">Tab indents. Press Escape, then Tab, to leave the editor.</p>
+    </section>
+    <section class="result" aria-label="Result">
+      <div class="tabs" role="tablist" aria-label="Result">
+        <button role="tab" id="tab-trace" aria-controls="trace" aria-selected="true">Trace</button>
+        <button role="tab" id="tab-graph" aria-controls="graph" aria-selected="false" tabindex="-1">States</button>
+        <button role="tab" id="tab-tla" aria-controls="tla" aria-selected="false" tabindex="-1">TLA+</button>
+        <button role="tab" id="tab-output" aria-controls="output" aria-selected="false" tabindex="-1">Output</button>
+      </div>
+      <p id="status" role="status">Loading the checker…</p>
+      <div role="tabpanel" id="trace" aria-labelledby="tab-trace" tabindex="0"></div>
+      <div role="tabpanel" id="graph" aria-labelledby="tab-graph" tabindex="0" hidden></div>
+      <div role="tabpanel" id="tla" aria-labelledby="tab-tla" tabindex="0" hidden></div>
+      <div role="tabpanel" id="output" aria-labelledby="tab-output" tabindex="0" hidden></div>
+    </section>
+  </div>
+</main>
+<script type="application/json" id="examples">{{.ExamplesJSON}}</script>
+<script src="playground.js" defer></script>
 </body>
 </html>`))
 
