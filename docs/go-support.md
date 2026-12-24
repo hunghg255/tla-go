@@ -18,12 +18,13 @@ never guesses. `tla-go --explain` lists what is checked.
 | --- | --- |
 | Types | `bool`, every integer type (wrapping as Go does, unsigned included), `float32`/`float64`, `string`, structs, arrays, slices, maps, pointers to structs, named types and their constants, interfaces (`error`, `any`, your own, embedded ones), `sync.Mutex` |
 | Statements | `if` (with init), `for` (three-clause, condition, infinite), `range` over ints, slices, arrays, strings and maps, `switch` (with init, no tag, `fallthrough`), type switches, type assertions (`x.(T)` and `v, ok := x.(T)`), labels with `break`/`continue`, `return` (named results too), `defer` (any call), `:=`, `=`, `op=`, `++`/`--`, multiple assignment |
-| Functions | functions and methods (value and pointer receivers) declared in the model, variadic helpers, several results, `func init()`; function values: function literals (closures), declared functions and method values used as values, function-typed variables, fields, slice elements and results, calling them, `defer func() {...}()` |
+| Functions | functions and methods (value and pointer receivers) declared in the model, generic functions and types, variadic helpers, several results, `func init()`; function values: function literals (closures), declared functions and method values used as values, function-typed variables, fields, slice elements and results, calling them, `defer func() {...}()` |
 | Builtins | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, error types of your own, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
+| `cmp` | `Compare`, `Less`, `Ordered` |
 | `sync` | `Mutex`, `RWMutex` and `WaitGroup`: variables, fields, embedded fields and pointers |
 | `tla` | `Yield`, `Assume`, `Old` |
 
@@ -47,6 +48,12 @@ Semantics to know:
 - **Your own error types** work with `errors.Is` (their `Is` and `Unwrap`
   methods are called) and `errors.As(err, &x)`. An `As` method, an `Unwrap`
   that returns several errors and `errors.Join` are not supported yet.
+- **Generics run as the types they are used with.** Constraints, type
+  arguments you write or leave out, and methods of generic types work.
+  `Pair[int, int]` and `Pair[int, int8]` are two types, also in an
+  interface; a trace prints both as `Pair{...}`. A generic function is
+  never an action or a rule, since nothing says which types to try: call
+  it from one, as in `func PushInt(n int) { push(&stack, n) }`.
 - **Aliasing is kept.** Two names for one map or one struct (through a
   pointer) see each other's changes, across steps too.
 - **Maps are iterated in key order**, not at random. A bug that needs
@@ -96,8 +103,7 @@ Not supported yet: `sync.Cond`,
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set
 of every function to try), action parameters of interface type without
-`//tla:values`, a lock used through an interface (`sync.Locker`), generics
-(generic functions are skipped),
+`//tla:values`, a lock used through an interface (`sync.Locker`),
 `goto`, calls to packages other than those listed above (including your
 own packages), the rest of `time` beyond the clock and timers (below),
 `math/rand`.
@@ -118,6 +124,9 @@ The translator covers what the native engine does, except:
 
 - floating-point numbers, ordering of strings, ranging over a string,
   three-index slices, slices that share an array (they are values there);
+  changing a map or slice through a local variable that shares it with
+  another one (`m := all; m[k] = v`; a parameter that the function does not
+  assign to is fine);
   integers above the largest `int64`;
 - pointers, except a method's pointer receiver (translated as an alias of
   the variable it points to);

@@ -312,7 +312,7 @@ func (g *gen) mutexCall(call *ast.CallExpr) (int, string, bool) {
 	if !ok {
 		return 0, "", false
 	}
-	s := g.m.Info.Selections[sel]
+	s := g.m.Selections[sel]
 	if s == nil || s.Kind() != types.MethodVal {
 		return 0, "", false
 	}
@@ -569,15 +569,22 @@ func (g *gen) isPrint(call *ast.CallExpr) bool {
 // userFunc finds the declaration a call runs, and its receiver expression
 // for a method call.
 func (g *gen) userFunc(call *ast.CallExpr) (*ast.FuncDecl, ast.Expr) {
-	switch f := ast.Unparen(call.Fun).(type) {
+	fun := ast.Unparen(call.Fun)
+	switch ix := fun.(type) { // f[int](x)
+	case *ast.IndexExpr:
+		fun = ix.X
+	case *ast.IndexListExpr:
+		fun = ix.X
+	}
+	switch f := fun.(type) {
 	case *ast.Ident:
 		if fn, ok := g.m.Info.Uses[f].(*types.Func); ok {
-			return g.m.Funcs[fn], nil
+			return g.m.FuncDecl(fn, g.m.Info.Instances[f].TypeArgs), nil
 		}
 	case *ast.SelectorExpr:
-		if sel := g.m.Info.Selections[f]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 {
-			if fn, ok := sel.Obj().(*types.Func); ok && g.m.Funcs[fn] != nil {
-				return g.m.Funcs[fn], f.X
+		if sel := g.m.Selections[f]; sel != nil && sel.Kind() == types.MethodVal && len(sel.Index()) == 1 {
+			if fn, ok := sel.Obj().(*types.Func); ok && g.m.Funcs[fn.Origin()] != nil {
+				return g.m.FuncDecl(fn, nil), f.X
 			}
 		}
 	}
@@ -601,13 +608,67 @@ func (g *gen) inline(call *ast.CallExpr, decl *ast.FuncDecl, recv ast.Expr, en *
 			}
 			callee.alias(name, recv, en)
 		} else {
-			callee.define(name, "("+g.expr(recv, en)+")")
+			g.pass(callee, decl, sig.Recv(), recv, en)
 		}
 	}
 	for i, a := range call.Args {
-		callee.define(sig.Params().At(i).Name(), "("+g.expr(a, en)+")")
+		g.pass(callee, decl, sig.Params().At(i), a, en)
 	}
 	return frame{stmts: decl.Body.List, env: callee, boundary: true}
+}
+
+// pass gives a parameter its argument. A map or slice is shared with the
+// caller's variable: where the function keeps the parameter as it is, the
+// parameter is another name for that variable.
+func (g *gen) pass(callee *env, decl *ast.FuncDecl, param *types.Var, arg ast.Expr, en *env) {
+	switch g.typeOf(arg).Underlying().(type) {
+	case *types.Map, *types.Slice:
+		if isVariable(arg) && !g.assigned(decl, param.Name()) {
+			callee.alias(param.Name(), arg, en)
+			return
+		}
+	}
+	callee.define(param.Name(), "("+g.expr(arg, en)+")")
+}
+
+// isVariable reports whether e is x or x.f.
+func isVariable(e ast.Expr) bool {
+	switch e := e.(type) {
+	case *ast.Ident:
+		return e.Name != "nil"
+	case *ast.ParenExpr:
+		return isVariable(e.X)
+	case *ast.SelectorExpr:
+		return isVariable(e.X)
+	}
+	return false
+}
+
+// assigned reports whether a function assigns to a variable called name.
+func (g *gen) assigned(decl *ast.FuncDecl, name string) bool {
+	found := false
+	is := func(e ast.Expr) {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok && id.Name == name {
+			found = true
+		}
+	}
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range n.Lhs {
+				is(l)
+			}
+		case *ast.RangeStmt:
+			if n.Key != nil {
+				is(n.Key)
+			}
+			if n.Value != nil {
+				is(n.Value)
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // end writes the next state of a path: the package variables, and the task

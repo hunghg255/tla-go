@@ -107,6 +107,13 @@ type Model struct {
 	ChanUse     ast.Node                   // the first channel, go statement, select or WaitGroup; the replay cannot follow them
 	Nodes       []ast.Node
 	Consts      map[*types.Named][]*types.Const
+	Selections  map[*ast.SelectorExpr]Selection
+
+	context     *types.Context // makes identical types one
+	wrapped     map[ast.Expr]bool
+	instances   map[string]*ast.FuncDecl   // the copies of generic functions
+	localTypes  map[*types.TypeName]string // the copy each of their local types is in
+	sourceNodes int                        // how many Nodes are the model's own; the rest are copies'
 }
 
 // Error is a problem with the model itself (it does not parse, does not
@@ -219,7 +226,9 @@ func (m *Model) typeCheck() error {
 		Instances:  map[*ast.Ident]types.Instance{},
 	}
 	var errs []string
+	m.context = types.NewContext()
 	conf := types.Config{
+		Context:  m.context,
 		Importer: &modelImporter{fset: m.Fset, fallback: StdImporter(m.Fset)},
 		Error: func(err error) {
 			if len(errs) < 10 {
@@ -232,7 +241,15 @@ func (m *Model) typeCheck() error {
 		return errorf("the model does not type-check:\n  %s", strings.Join(errs, "\n  "))
 	}
 	m.Pkg = pkg
+	m.Selections = map[*ast.SelectorExpr]Selection{}
+	for e, sel := range m.Info.Selections {
+		m.Selections[e] = sel
+	}
+	m.wrapped = map[ast.Expr]bool{}
+	m.instances = map[string]*ast.FuncDecl{}
+	m.localTypes = map[*types.TypeName]string{}
 	m.numberNodes()
+	m.sourceNodes = len(m.Nodes)
 	m.findTimeUse()
 	return m.classify()
 }
@@ -362,12 +379,6 @@ func (m *Model) classify() error {
 		name := d.Name.Name
 		noParams := sig.Params().Len() == 0
 		returnsBool := sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type().Underlying(), types.Typ[types.Bool])
-		if sig.TypeParams() != nil {
-			if ast.IsExported(name) {
-				m.Skipped = append(m.Skipped, Skipped{name, "generic functions are not checked"})
-			}
-			continue
-		}
 		role := ""
 		fairness := Unfair
 		var values = map[string][]string{}
@@ -431,6 +442,14 @@ func (m *Model) classify() error {
 			}
 		}
 		if role == "ignore" {
+			continue
+		}
+		if sig.TypeParams() != nil && (ast.IsExported(name) || prop != nil || role != "") {
+			// nothing says which types to check it with
+			if len(dirs) > 0 {
+				return errorf("%s: %s is generic, so it is neither an action nor a rule and takes no directives", m.Pos(d.Pos()), name)
+			}
+			m.Skipped = append(m.Skipped, Skipped{name, "it is generic, so it is neither an action nor a rule"})
 			continue
 		}
 		boolRule := noParams && returnsBool

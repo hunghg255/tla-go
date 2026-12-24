@@ -67,7 +67,7 @@ done; unticked ones are the roadmap, most valuable first in each section.
       and their stable forms running Go's own sort. Native engine only.
 - [x] Interfaces, type switches and assertions, error types of your own
       with `errors.Is` and `errors.As`. Native engine only.
-- [ ] Generics.
+- [x] Generics: generic functions and types, on both engines.
 - [ ] Checks: an exported `func() error` as a rule that must return nil
       (tla-py's checks that only have to run).
 

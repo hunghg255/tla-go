@@ -227,7 +227,7 @@ func (w withMethod) Format(s fmt.State, verb rune) {
 		fmt.Fprintf(s, spec, raw.Interface())
 		return
 	}
-	decl := g.in.m.Funcs[w.f.m]
+	decl := g.in.m.FuncDecl(w.f.m, nil)
 	if decl == nil {
 		g.in.unsupported(g.at, "the method %s of a value printed by fmt", w.f.m.Name())
 	}

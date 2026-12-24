@@ -18,12 +18,13 @@ không bao giờ đoán. `tla-go --explain` liệt kê những gì được ki�
 | --- | --- |
 | Kiểu | `bool`, mọi kiểu số nguyên (tràn vòng như Go, cả không dấu), `float32`/`float64`, `string`, struct, mảng, slice, map, con trỏ tới struct, kiểu có tên và các hằng của nó, interface (`error`, `any`, của bạn, cả loại nhúng), `sync.Mutex` |
 | Câu lệnh | `if` (có init), `for` (ba mệnh đề, một điều kiện, vô hạn), `range` trên int, slice, mảng, string và map, `switch` (có init, không tag, `fallthrough`), type switch, type assertion (`x.(T)` và `v, ok := x.(T)`), label với `break`/`continue`, `return` (cả kết quả có tên), `defer` (mọi lời gọi), `:=`, `=`, `op=`, `++`/`--`, gán nhiều biến |
-| Hàm | hàm và method (value và pointer receiver) khai báo trong model, hàm phụ variadic, nhiều kết quả, `func init()`; giá trị hàm: function literal (closure), hàm đã khai báo và method value dùng như giá trị, biến, trường, phần tử slice và kết quả có kiểu hàm, gọi chúng, `defer func() {...}()` |
+| Hàm | hàm và method (value và pointer receiver) khai báo trong model, hàm và kiểu generic, hàm phụ variadic, nhiều kết quả, `func init()`; giá trị hàm: function literal (closure), hàm đã khai báo và method value dùng như giá trị, biến, trường, phần tử slice và kết quả có kiểu hàm, gọi chúng, `defer func() {...}()` |
 | Builtin | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, kiểu lỗi của riêng bạn, `fmt.Errorf` (với `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (các verb `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
+| `cmp` | `Compare`, `Less`, `Ordered` |
 | `sync` | `Mutex`, `RWMutex` và `WaitGroup`: biến, trường, trường nhúng và con trỏ |
 | `tla` | `Yield`, `Assume`, `Old` |
 
@@ -47,6 +48,12 @@ Những điểm ngữ nghĩa cần biết:
 - **Kiểu lỗi của riêng bạn** dùng được với `errors.Is` (method `Is` và `Unwrap`
   của chúng được gọi) và `errors.As(err, &x)`. Method `As`, `Unwrap` trả về
   nhiều lỗi và `errors.Join` chưa được hỗ trợ.
+- **Generics chạy với đúng kiểu được dùng.** Constraint, type argument viết ra
+  hay để Go tự suy ra, và method của kiểu generic đều dùng được. `Pair[int, int]`
+  và `Pair[int, int8]` là hai kiểu, kể cả khi nằm trong interface; trace in cả hai
+  là `Pair{...}`. Hàm generic không bao giờ là action hay quy tắc, vì không có gì
+  cho biết phải thử kiểu nào: hãy gọi nó từ một action, như
+  `func PushInt(n int) { push(&stack, n) }`.
 - **Aliasing được giữ.** Hai tên của cùng một map hay một struct (qua con trỏ)
   thấy thay đổi của nhau, cả qua nhiều bước.
 - **Map được duyệt theo thứ tự key**, không ngẫu nhiên. Bug cần thứ tự map ngẫu
@@ -93,7 +100,7 @@ Chưa hỗ trợ: `sync.Cond`, `context`, `time.AfterFunc`, lệnh nhận nằm 
 thức, hàm thư viện dùng như giá trị (`strings.Map(unicode.ToUpper, s)`), method
 expression (`T.M`), tham số action có kiểu hàm (không có tập mọi hàm để thử),
 tham số action có kiểu interface mà không có `//tla:values`, khoá dùng qua
-interface (`sync.Locker`), generics (hàm generic bị bỏ qua), `goto`, gọi tới package ngoài danh sách trên (kể cả package
+interface (`sync.Locker`), `goto`, gọi tới package ngoài danh sách trên (kể cả package
 của bạn), phần còn lại của `time` ngoài đồng hồ và timer (bên dưới),
 `math/rand`.
 
@@ -111,7 +118,9 @@ của `Time` và `Duration` là của chính package time. Timer (`time.After`,
 Bộ dịch bao gồm những gì engine gốc làm được, trừ:
 
 - số thực, so sánh thứ tự string, range trên string, slice ba chỉ số, slice dùng
-  chung mảng (ở đó chúng là giá trị); số nguyên lớn hơn `int64` lớn nhất;
+  chung mảng (ở đó chúng là giá trị); đổi một map hay slice qua biến cục bộ dùng
+  chung nó với biến khác (`m := all; m[k] = v`; tham số mà hàm không gán lại thì
+  được); số nguyên lớn hơn `int64` lớn nhất;
 - con trỏ, trừ pointer receiver của method (được dịch thành bí danh của biến mà
   nó trỏ tới);
 - `defer`, trừ `defer mu.Unlock()` trong thân của chính action;

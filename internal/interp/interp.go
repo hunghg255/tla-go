@@ -360,7 +360,12 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 	case *ast.SelectorExpr:
 		return in.selector(e, sc)
 	case *ast.IndexExpr:
+		if in.isFuncName(e.X) { // f[int] used as a value
+			return in.eval(e.X, sc)
+		}
 		return in.index(e, sc, false)
+	case *ast.IndexListExpr:
+		return in.eval(e.X, sc)
 	case *ast.SliceExpr:
 		return in.slice(e, sc)
 	case *ast.StarExpr:
@@ -412,11 +417,13 @@ func (in *Interp) evalIdent(id *ast.Ident, sc *Scope) Value {
 	case *types.Const:
 		return in.constValue(types.TypeAndValue{Type: o.Type(), Value: o.Val()})
 	case *types.Func:
-		if decl := in.m.Funcs[o]; decl != nil && decl.Body != nil {
-			if o.Type().(*types.Signature).TypeParams() != nil {
-				in.unsupported(id, "a generic function used as a value")
+		targs := in.m.Info.Instances[id].TypeArgs
+		if decl := in.m.FuncDecl(o, targs); decl != nil && decl.Body != nil {
+			f := &FuncVal{Decl: decl}
+			if in.m.Wrapped(id) {
+				f.Via = "literal"
 			}
-			return &FuncVal{Decl: decl}
+			return f
 		}
 	}
 	in.unsupported(id, "the name %s used as a value", id.Name)
@@ -731,7 +738,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 }
 
 func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
-	if sel, ok := in.m.Info.Selections[e]; ok && sel.Kind() == types.FieldVal {
+	if sel, ok := in.m.Selections[e]; ok && sel.Kind() == types.FieldVal {
 		v := in.eval(e.X, sc)
 		for _, idx := range sel.Index() {
 			v = in.field(e, v, idx)
@@ -743,7 +750,7 @@ func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
 			in.unsupported(e, "%s.%s used as a value (library functions can only be called)", id.Name, e.Sel.Name)
 		}
 	}
-	if sel, ok := in.m.Info.Selections[e]; ok && sel.Kind() == types.MethodVal {
+	if sel, ok := in.m.Selections[e]; ok && sel.Kind() == types.MethodVal {
 		return in.methodValue(e, sel, sc)
 	}
 	in.unsupported(e, "this method used as a value")
@@ -949,7 +956,7 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 			in.unsupported(e, "assigning into %s", Format(xv))
 		}
 	case *ast.SelectorExpr:
-		sel, ok := in.m.Info.Selections[e]
+		sel, ok := in.m.Selections[e]
 		if !ok || sel.Kind() != types.FieldVal {
 			in.unsupported(e, "assigning to %s", e.Sel.Name)
 		}

@@ -92,8 +92,97 @@ func (e *ErrP) Error() string { return "errp " + strconv.Itoa(e.N) }
 func (e *ErrP) Unwrap() error { return e.Err }
 func (l Level) Sum(n int) int { return int(l) + n }
 
+// generic types and functions
+type (
+	Number interface{ ~int | ~int8 | ~uint8 | ~int64 }
+	St[T any] struct {
+		Xs []T
+		N  int
+	}
+	Two[A comparable, B any] struct {
+		A A
+		B B
+	}
+	List[T any] struct {
+		V    T
+		Next *List[T]
+	}
+	Has[T any] interface{ Get() T }
+)
+
+func (s *St[T]) Push(x T) int {
+	if len(s.Xs) < 6 {
+		s.Xs = append(s.Xs, x)
+	}
+	s.N++
+	return s.N
+}
+func (s *St[T]) Pop() (x T, ok bool) {
+	if len(s.Xs) == 0 {
+		return
+	}
+	x, s.Xs = s.Xs[len(s.Xs)-1], s.Xs[:len(s.Xs)-1]
+	return x, true
+}
+func (s St[T]) Len() int                   { s.N++; return len(s.Xs) + s.N }
+func (s St[T]) Each(f func(int, T))        { for i, x := range s.Xs { f(i, x) } }
+func (t Two[A, B]) Get() B                 { return t.B }
+func (t Two[A, B]) Is(a A) bool            { return t.A == a }
+func (l *List[T]) Add(v T) *List[T]        { return &List[T]{v, l} }
+func apply[T, U any](xs []T, f func(T) U) []U {
+	var out []U
+	for _, x := range xs {
+		out = append(out, f(x))
+	}
+	return out
+}
+func fold[S ~[]E, E, A any](xs S, a A, f func(A, E) A) A {
+	for _, x := range xs {
+		a = f(a, x)
+	}
+	return a
+}
+func total[T Number](xs ...T) (t T) {
+	for _, x := range xs {
+		t = t*3 + x
+	}
+	return t - T(len(xs))/2
+}
+func larger[T int | string | Level | float64](a, b T) T {
+	if a > b {
+		return a
+	}
+	return b
+}
+func zero[T any]() (z T) { return }
+func same[T comparable](a, b T) bool { return a == b }
+func as[T any](x any) (T, bool) { t, ok := x.(T); return t, ok }
+func holds[T any](x any) string {
+	type local struct{ X T }
+	var l any = local{}
+	switch x := x.(type) {
+	case T:
+		return "yes " + kind(x)
+	case []T, Two[int, T], St[T]:
+		return "in"
+	case Has[T]:
+		return "has " + kind(x.Get())
+	}
+	if _, ok := l.(local); !ok || l != any(local{}) && kind(zero[T]()) != "ref" {
+		return "bad"
+	}
+	return "no"
+}
+func twice[T any](f func(T) T) func(T) T { return func(x T) T { return f(f(x)) } }
+
 func kind(x any) string {
 	switch v := x.(type) {
+	case Two[string, int]:
+		return "two " + v.A
+	case Two[int8, Level]:
+		return "two level " + v.B.String()
+	case St[int]:
+		return "stack " + strconv.Itoa(v.Len())
 	case nil:
 		return "nil"
 	case int, int8:
@@ -164,6 +253,12 @@ var (
 	gas                   = []any{1, "x", gp, nil, Mid}
 	gma                   = map[any]int{1: 1, int8(1): 2, "x": 3, Mid: 4, gp: 5}
 	gbx                   = Box{gp, 1}
+	gsi  St[int]
+	gsp                   = &St[Two[string, int]]{N: 2}
+	gtw                   = Two[string, int]{"a", 1}
+	gli  *List[int8]
+	ghs  Has[int]         = gtw
+	gmt                   = map[Two[int8, Level]]int{{1, Mid}: 1}
 	log    []string
 )
 
@@ -181,6 +276,8 @@ func clip(s string) string {
 	}
 	return s
 }
+
+func garr2(x int) [2]int { return [2]int{x, x + 1} }
 
 func pair(a, b int) (int, int) { return b, a }
 
@@ -218,6 +315,7 @@ type fuzzer struct {
 	result string   // the enclosing function's result type
 	muts   []string // the case's helpers that change variables
 	named  bool     // the result is named "res"
+	params bool     // the enclosing function has type parameters T and U
 }
 
 var fuzzGlobals = []fvar{
@@ -231,6 +329,8 @@ var fuzzGlobals = []fvar{
 	{name: "gn", typ: "*Node"}, {name: "gk", typ: "K"}, {name: "gfn", typ: "func(int) int"}, {name: "gerr", typ: "error"},
 	{name: "gmat", typ: "[2][2]int"}, {name: "ga", typ: "any"}, {name: "ga", typ: "any"}, {name: "gsu", typ: "Summer"}, {name: "gke", typ: "Keyer"},
 	{name: "gas", typ: "[]any"}, {name: "gma", typ: "map[any]int"}, {name: "gbx", typ: "Box"},
+	{name: "gsi", typ: "St[int]"}, {name: "gtw", typ: "Two[string, int]"}, {name: "ghs", typ: "Has[int]"},
+	{name: "gmt", typ: "map[Two[int8, Level]]int"}, {name: "gli", typ: "*List[int8]"},
 }
 
 var intTypes = []string{"int", "int", "int", "int", "int8", "uint8", "int32", "uint32", "int64", "uint64", "Level"}
@@ -274,15 +374,17 @@ func (g *fuzzer) anyType() string {
 	return g.pick("int", "int", "int", "int8", "uint8", "int32", "uint32", "int64", "uint64", "float64", "float32", "string", "string",
 		"bool", "Level", "S", "*S", "[]int", "[]int", "[3]int", "map[string]int", "map[K]S", "map[int][]int", "[]S",
 		"map[*S]int", "map[Ref]int", "map[error]int", "[]string", "*Node", "K", "func(int) int", "error", "[2][2]int",
-		"any", "any", "Summer", "Keyer", "[]any", "map[any]int", "Box")
+		"any", "any", "Summer", "Keyer", "[]any", "map[any]int", "Box",
+		"St[int]", "Two[string, int]", "Has[int]", "map[Two[int8, Level]]int", "*List[int8]")
 }
 
 // ifaces are the interfaces, with types that can go into them.
 var ifaces = map[string][]string{
 	"any": {"int", "int", "int8", "string", "bool", "Level", "S", "*S", "*Node", "K", "[]int", "[3]int", "error", "func(int) int",
-		"map[string]int", "Summer", "Keyer", "Box", "float64", "[]any"},
-	"Summer": {"S", "*S", "Level", "Box", "Adder"},
-	"Keyer":  {"K", "*K", "*Node"},
+		"map[string]int", "Summer", "Keyer", "Box", "float64", "[]any", "Two[string, int]", "Two[int8, Level]", "St[int]"},
+	"Has[int]": {"Two[string, int]"},
+	"Summer":   {"S", "*S", "Level", "Box", "Adder"},
+	"Keyer":    {"K", "*K", "*Node"},
 }
 
 // concrete is a value that goes into an interface of type t.
@@ -380,6 +482,21 @@ func (g *fuzzer) expr(t string, d int) string {
 			return g.f("gas[%s]", g.index(3, d))
 		}
 		return g.f("%s(%s)", t, g.concrete(t, d))
+	case "Has[int]":
+		if g.one(12) {
+			return "Has[int](nil)"
+		}
+		return g.f("Has[int](%s)", g.concrete(t, d))
+	case "Two[string, int]":
+		return g.pick("gtw", g.f("Two[string, int]{%s, %s}", g.expr("string", d-1), g.expr("int", d-1)), g.f("Two[string, int]{B: %s}", g.expr("int", d-1)))
+	case "Two[int8, Level]":
+		return g.f("Two[int8, Level]{%s, %s}", g.expr("int8", d-1), g.expr("Level", d-1))
+	case "St[int]":
+		return g.pick("gsi", g.f("St[int]{Xs: %s}", g.expr("[]int", d-1)), "zero[St[int]]()")
+	case "*List[int8]":
+		return g.pick("gli", "nil", g.f("&List[int8]{V: %s}", g.expr("int8", d-1)), g.f("(&List[int8]{}).Add(%s)", g.expr("int8", d-1)))
+	case "map[Two[int8, Level]]int":
+		return g.pick("gmt", g.f("map[Two[int8, Level]]int{%s: %s}", g.expr("Two[int8, Level]", d-1), g.expr("int", d-1)))
 	case "Adder":
 		return g.f("Adder(%s)", g.expr("*S", d-1))
 	case "*K":
@@ -403,7 +520,7 @@ func (g *fuzzer) expr(t string, d int) string {
 			g.f("%s[%d:]", x, g.r.Intn(2)), g.f("%s[:%d]", x, g.r.Intn(3)), g.f("%s[%d:%d]", x, g.r.Intn(2), 1+g.r.Intn(3)),
 			g.f("%s[%d:%d:%d]", x, g.r.Intn(2), 1+g.r.Intn(2), 2+g.r.Intn(2)),
 			g.f("make([]int, %d, %d)", g.r.Intn(3), 2+g.r.Intn(4)),
-			g.f("append([]int(nil), %s...)", x), g.f("gml[%s]", g.expr("int", d-1)), "gst.E", "gp.E")
+			g.f("append([]int(nil), %s...)", x), g.f("apply(%s, %s)", x, `func(x int) int { return x ^ 5 }`), g.f("apply[uint8, int]([]byte(%s), func(b uint8) int { return int(b) })", g.expr("string", d-1)), g.f("gml[%s]", g.expr("int", d-1)), "gst.E", "gp.E")
 	case "[3]int":
 		return g.pick("garr", g.f("[3]int{%s, %s}", g.expr("int", d-1), g.expr("int", d-1)), g.f("[...]int{1, 2: %s}", g.expr("int", d-1)))
 	case "[2][2]int":
@@ -425,7 +542,7 @@ func (g *fuzzer) expr(t string, d int) string {
 		if g.one(10) {
 			return "nil"
 		}
-		return g.pick("fx", "gst.Sum", "gp.Sum", g.f("func(x int) int { return x %s %s }", g.pick("+", "*", "-", "^"), g.expr("int", 0)))
+		return g.pick("fx", "gst.Sum", "gp.Sum", "zero[func(int) int]()", "twice(fx)", "gsi.Push", "twice[int](fx)", g.f("func(x int) int { return x %s %s }", g.pick("+", "*", "-", "^"), g.expr("int", 0)))
 	case "error":
 		return g.pick("nil", "errBase", g.f("errors.New(%s)", g.expr("string", d-1)), g.f("ErrK{%s}", g.expr("K", d-1)), g.f("&ErrP{%s, gerr}", g.expr("int", d-1)), `fmt.Errorf("w: %w", errBase)`,
 			g.f(`fmt.Errorf("%%d %%w", %s, gerr)`, g.expr("int", d-1)))
@@ -448,7 +565,21 @@ func (g *fuzzer) intExpr(t string, d int) string {
 	sub := func() string { return paren(g.expr(t, d-1)) }
 	if t == "int" && !g.one(3) {
 		n := func() string { return g.expr("int", d-1) }
-		switch g.r.Intn(24) {
+		switch g.r.Intn(31) {
+		case 24:
+			return g.pick(g.f("total(%s, %s)", n(), n()), g.f("int(total[int8](%s, 7))", g.expr("int8", d-1)), g.f("int(total([]uint8{%s, 9}...))", g.expr("uint8", d-1)))
+		case 25:
+			return g.f("larger(%s, %s)", n(), n())
+		case 26:
+			return g.f("fold(%s, %s, func(a int, x int) int { return a*2 + x })", g.variable("[]int", false), n())
+		case 27:
+			return g.f("%s.Get()", g.variable(g.pick("Has[int]", "Two[string, int]"), false))
+		case 28:
+			return g.f("%s.Len()", g.variable("St[int]", false))
+		case 29:
+			return g.f("gmt[%s]", g.expr("Two[int8, Level]", d-1))
+		case 30:
+			return g.f("len(apply(%s, func(s string) K { return K{Y: s} }))", g.expr("[]string", d-1))
 		case 0:
 			return g.f("len(%s)", g.expr(g.pick("string", "[]int", "map[string]int", "[]S", "[3]int", "[]string", "map[int][]int"), d-1))
 		case 1:
@@ -527,7 +658,15 @@ func (g *fuzzer) stringExpr(d int) string {
 		return g.pick(`""`, `"a"`, `"b,a"`, `"xé 日"`, "`r\\n`", `" t\t"`, `"A\"q"`)
 	}
 	s := func() string { return g.expr("string", d-1) }
-	switch g.r.Intn(18) {
+	switch g.r.Intn(22) {
+	case 18:
+		return g.f("holds[%s](%s)", g.pick("int", "string", "any", "Level", "Summer", "error", "[]int", "*S"), g.concrete("any", d))
+	case 19:
+		return g.f("larger(%s, %s)", s(), s())
+	case 20:
+		return g.f(`strings.Join(apply(%s, func(x int) string { return %s }), ",")`, g.variable("[]int", false), g.pick("strconv.Itoa(x)", "gs", "holds[int](x)"))
+	case 21:
+		return g.f(`twice(func(s string) string { return s + %s })("t")`, s())
 	case 16:
 		return g.f("%s.Key()", g.variable("Keyer", false))
 	case 17:
@@ -563,7 +702,7 @@ func (g *fuzzer) stringExpr(d int) string {
 func (g *fuzzer) format(d int) string {
 	t := g.anyType()
 	for t == "func(int) int" || t == "*S" || t == "*Node" || t == "map[*S]int" || t == "map[Ref]int" || t == "map[error]int" ||
-		t == "Keyer" || t == "Summer" || t == "any" || t == "[]any" || t == "map[any]int" || t == "Box" { // these can print as addresses
+		t == "Keyer" || t == "Summer" || t == "any" || t == "[]any" || t == "map[any]int" || t == "Box" || t == "Has[int]" || t == "*List[int8]" { // these can print as addresses
 		t = g.anyType()
 	}
 	x := g.expr(t, d-1)
@@ -595,9 +734,14 @@ func (g *fuzzer) boolExpr(d int) string {
 	if d <= 0 {
 		return g.pick("true", "false", "gi > gj", "gb")
 	}
-	switch g.r.Intn(15) {
+	switch g.r.Intn(17) {
+	case 15:
+		t := g.pick("int", "string", "K", "any", "Two[string, int]", "Has[int]", "*S")
+		return g.f("same[%s](%s, %s)", t, g.expr(t, d-1), g.expr(t, d-1))
+	case 16:
+		return g.f("gtw.Is(%s)", g.expr("string", d-1))
 	case 12:
-		t := g.pick("any", "any", "Summer", "Keyer", "Box")
+		t := g.pick("any", "any", "Summer", "Keyer", "Box", "Has[int]")
 		return g.f("(%s %s %s)", g.variable(t, false), g.pick("==", "!="), paren(g.expr(t, d-1)))
 	case 13:
 		t := g.pick("int", "Level", "*S", "string", "K", "Summer")
@@ -703,7 +847,54 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		g.compound(b)
 		return
 	}
-	switch g.r.Intn(35) {
+	switch g.r.Intn(45) {
+	case 41:
+		x := g.variable("[]S", true)
+		w("if len(%s) < 6 { %s = append(%s, %s) }", x, g.variable("[]S", true), x, g.pick(g.expr("S", 1), "gst", "gss[0]", "gss[:1]..."))
+	case 42:
+		v := g.fresh()
+		w("%s := append(gss%s, %s)", v, g.pick("", "[:1]", "[:0]", "[1:]"), g.expr("S", 1))
+		w("%s[0].A ^= %s; %[1]s[0].C[1]++", v, g.expr("int", 1))
+		g.define(b, v, "[]S", false)
+	case 43:
+		w("%s", g.pick("slices.Reverse(gss)", "copy(gss, gss[1:])", "copy(gss[1:], gss)", "clear(gss[1:])", "gp = &gss[0]", "gp = &gss[1]", "gq = &gss[0]",
+			"sort.Slice(gss, func(i, j int) bool { return gss[i].A < gss[j].A })", "gst = gss[0]"))
+	case 44:
+		v := g.fresh()
+		w("%s := [][2]int{{1, 2}, {%s, 4}}; %s = append(%s, garr2(%s)); gi ^= %s[1][0] + %s[2][1]", v, g.expr("int", 1), v, v, g.expr("int", 1), v, v)
+	case 35:
+		w("%s.Push(%s)", g.variable("St[int]", false), g.expr("int", 2))
+	case 36:
+		v, ok := g.fresh(), g.fresh()
+		w("%s, %s := %s.Pop()", v, ok, g.variable("St[int]", false))
+		g.define(b, v, "int", false)
+		g.define(b, ok, "bool", false)
+	case 37:
+		v, ok := g.fresh(), g.fresh()
+		t := g.pick("int", "string", "*S", "Level", "Summer", "Two[string, int]", "Has[int]")
+		w("%s, %s := as[%s](%s)", v, ok, t, g.variable("any", false))
+		g.define(b, v, t, false)
+		g.define(b, ok, "bool", false)
+	case 38:
+		w("%s.Each(func(i, x int) { %s ^= x << (i & 7) })", g.variable("St[int]", false), g.variable("int", true))
+	case 39:
+		w("gsp.Push(%s)", g.expr("Two[string, int]", 2))
+		w("if len(gmt) < 5 { gmt[%s]++ }", g.expr("Two[int8, Level]", 1))
+	case 40:
+		if !g.params {
+			break
+		}
+		v := g.fresh()
+		w("%s", g.pick(
+			g.f("var %s T; ga = %s", v, v),
+			g.f("if %s, ok := ga.(T); ok { show(kind(%s)) }", v, v),
+			g.f("%s := map[U][]T{}; var u U; %s[u] = append(%s[u], zero[T]()); show(fmt.Sprint(len(%s[u])))", v, v, v, v),
+			g.f("type %s struct { X U; Y []T }; ga = %s{Y: make([]T, 1)}", v, v),
+			g.f("%s := func(u U) any { return Two[U, T]{A: u} }; ga = %s(zero[U]())", v, v),
+			g.f("switch %s := ga.(type) { case []T: show(strconv.Itoa(len(%s))); case Has[T]: show(\"has\") }", v, v),
+			g.f("var %s, _ = as[U](ga); show(fmt.Sprint(same(%s, zero[U]())))", v, v),
+			g.f("for _, %s := range []any{zero[T](), zero[U]()} { show(holds[T](%s)) }", v, v),
+			"show(holds[U](ga))"))
 	case 27, 28:
 		t := g.pointerMap()
 		m := g.variable(t, false)
@@ -1005,18 +1196,25 @@ func fuzzCase(r *rand.Rand) string {
 		name := fmt.Sprintf("hCASE%c", 'a'+i)
 		g.vars, g.result, g.named, g.action = []fvar{{name: "x", typ: "int"}}, "int", g.one(2), false
 		g.muts = muts
+		params, call := "", name
+		g.params = g.one(2)
+		if g.params {
+			params = "[T any, U comparable]"
+			call = name + g.pick("[int, string]", "[S, int8]", "[[]int, *S]", "[any, K]", "[Two[string, int], Level]", "[error, any]")
+		}
 		if g.named {
-			fmt.Fprintf(&b, "func %s(x int) (res int) {\n", name)
+			fmt.Fprintf(&b, "func %s%s(x int) (res int) {\n", name, params)
 		} else {
-			fmt.Fprintf(&b, "func %s(x int) int {\n", name)
+			fmt.Fprintf(&b, "func %s%s(x int) int {\n", name, params)
 		}
 		body(1 + r.Intn(4))
 		g.ret(&b, false)
 		b.WriteString("}\n")
-		muts = append(muts, name)
+		muts = append(muts, call)
 	}
 	for _, name := range []string{"CCASEa", "CCASEb"} {
 		g.vars, g.result, g.named, g.action, g.muts = nil, "", false, true, muts
+		g.params = false
 		fmt.Fprintf(&b, "func %s() {\n", name)
 		body(2 + r.Intn(5))
 		b.WriteString("}\n")

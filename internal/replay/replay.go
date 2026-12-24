@@ -681,7 +681,7 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		})
 		b.WriteString("}")
 	case reflect.Struct:
-		b.WriteString(v.Type().Name())
+		b.WriteString(tlaTypeName(v.Type()))
 		b.WriteString("{")
 		for i := 0; i < v.NumField(); i++ {
 			if i > 0 {
@@ -718,7 +718,7 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 				return
 			}
 			if e.IsNil() && t.Elem().Name() != "" {
-				b.WriteString("(*" + t.Elem().Name() + ")(nil)")
+				b.WriteString("(*" + tlaTypeName(t.Elem()) + ")(nil)")
 				return
 			}
 		}
@@ -729,7 +729,7 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		}
 		switch k := t.Kind(); {
 		case k >= reflect.Bool && k <= reflect.Float64, k == reflect.String: // int64(3) is not 3
-			b.WriteString(t.Name() + "(")
+			b.WriteString(tlaTypeName(t) + "(")
 			tlaFmt(b, e)
 			b.WriteString(")")
 		default:
@@ -746,13 +746,19 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 	}
 }
 
+// tlaTypeName is a type's name without type arguments: Stack for Stack[int].
+func tlaTypeName(t reflect.Type) string {
+	name, _, _ := strings.Cut(t.Name(), "[")
+	return name
+}
+
 var tlaLiteralName = regexp.MustCompile("(^glob\\.)|(\\.func[0-9]+(\\.[0-9]+)*$)")
 
 // tlaFuncName turns the compiler's name of a function into the trace's:
 // main.F is F, main.(*T).M-fm (a method value) is (*T).M, and a function
 // literal (main.F.func1, main.glob..func1) is literal.
 func tlaFuncName(name string) string {
-	name = strings.TrimPrefix(name, "main.")
+	name = strings.TrimPrefix(strings.ReplaceAll(name, "[...]", ""), "main.")
 	if strings.HasPrefix(name, "go:interface") {
 		return "interface" + strings.TrimSuffix(name[strings.LastIndex(name, "."):], "-fm")
 	}
@@ -811,6 +817,20 @@ func tlaLess(a, b reflect.Value) bool {
 		return a.String() < b.String()
 	case reflect.Bool:
 		return !a.Bool() && b.Bool()
+	case reflect.Struct:
+		for i := 0; i < a.NumField(); i++ {
+			if x, y := a.Field(i), b.Field(i); tlaLess(x, y) || tlaLess(y, x) {
+				return tlaLess(x, y)
+			}
+		}
+		return false
+	case reflect.Array:
+		for i := 0; i < a.Len(); i++ {
+			if x, y := a.Index(i), b.Index(i); tlaLess(x, y) || tlaLess(y, x) {
+				return tlaLess(x, y)
+			}
+		}
+		return false
 	}
 	var x, y strings.Builder
 	tlaFmt(&x, a)
