@@ -464,7 +464,14 @@ func (c *Checker) stepError(i int32, err error, action int) *Result {
 		if refusal.Goroutine {
 			return c.result(Panicked, "", "A goroutine panicked: "+err.Error(), c.trace(i))
 		}
-		if !c.opts.StrictPanics || c.expected(c.states[i], refusal, action) {
+		if !c.opts.StrictPanics {
+			return nil
+		}
+		expected, err2 := c.expected(refusal, action)
+		if err2 != nil {
+			return c.stepError(i, err2, action)
+		}
+		if expected {
 			return nil
 		}
 		return c.result(Panicked, "", "A call panicked: "+err.Error(), c.trace(i))
@@ -475,20 +482,22 @@ func (c *Checker) stepError(i int32, err error, action int) *Result {
 // expected reports whether a panic carries an error the action, or
 // --expect, declares: such a panic refuses the call even with
 // --strict-panics.
-func (c *Checker) expected(s *interp.State, r *interp.Refusal, action int) bool {
+func (c *Checker) expected(r *interp.Refusal, action int) (bool, error) {
 	if r.Value == nil {
-		return true // tla.Assume
+		return true, nil // tla.Assume
 	}
 	names := append([]string{}, c.opts.Expect...)
 	if action >= 0 {
 		names = append(names, c.m.Actions[action].Expected...)
 	}
 	for _, n := range names {
-		if idx := c.m.VarNamed(n); idx >= 0 && interp.ErrorIs(r.Value, s.Globals[idx]) {
-			return true
+		if idx := c.m.VarNamed(n); idx >= 0 {
+			if is, err := c.in.PanickedWith(r, idx); is || err != nil {
+				return is, err
+			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // ---- printing ----

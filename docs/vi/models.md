@@ -167,10 +167,9 @@ vì sao có thứ bị bỏ qua.
 ## Những phần của Go mà tla-go chạy được
 
 Xem [Hỗ trợ Go](go-support.md) để có danh sách đầy đủ. Tóm tắt: int, float,
-bool, string, struct, mảng, slice, map, con trỏ tới struct, method, điều
-khiển luồng (`if`, `for`, `range`, `switch`, label, `defer`), `errors`,
+bool, string, struct, mảng, slice, map, con trỏ tới struct, method, interface, điều
+khiển luồng (`if`, `for`, `range`, `switch`, type switch, label, `defer`), `errors`,
 `fmt.Sprintf`/`Errorf` với `%w`, các hàm thông dụng của `strings`, `strconv`,
 `slices` và `sort`, `sync.Mutex`, giá trị hàm và closure, channel, `select`,
 lệnh `go`, `sync.WaitGroup` và timer ([Channel và goroutine](channels.md)).
-Chưa có: `sync.Cond`, `context`, interface ngoài `error`, type switch và type
-assertion, generics, import package của chính bạn.
+Chưa có: `sync.Cond`, `context`, generics, import package của chính bạn.

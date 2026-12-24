@@ -16,13 +16,13 @@ never guesses. `tla-go --explain` lists what is checked.
 
 | Area | Supported |
 | --- | --- |
-| Types | `bool`, every integer type (wrapping as Go does, unsigned included), `float32`/`float64`, `string`, structs, arrays, slices, maps, pointers to structs, named types and their constants, `error`, `sync.Mutex` |
-| Statements | `if` (with init), `for` (three-clause, condition, infinite), `range` over ints, slices, arrays, strings and maps, `switch` (with init, no tag, `fallthrough`), labels with `break`/`continue`, `return` (named results too), `defer` (any call), `:=`, `=`, `op=`, `++`/`--`, multiple assignment |
+| Types | `bool`, every integer type (wrapping as Go does, unsigned included), `float32`/`float64`, `string`, structs, arrays, slices, maps, pointers to structs, named types and their constants, interfaces (`error`, `any`, your own, embedded ones), `sync.Mutex` |
+| Statements | `if` (with init), `for` (three-clause, condition, infinite), `range` over ints, slices, arrays, strings and maps, `switch` (with init, no tag, `fallthrough`), type switches, type assertions (`x.(T)` and `v, ok := x.(T)`), labels with `break`/`continue`, `return` (named results too), `defer` (any call), `:=`, `=`, `op=`, `++`/`--`, multiple assignment |
 | Functions | functions and methods (value and pointer receivers) declared in the model, variadic helpers, several results, `func init()`; function values: function literals (closures), declared functions and method values used as values, function-typed variables, fields, slice elements and results, calling them, `defer func() {...}()` |
 | Builtins | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
-| `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.Unwrap`, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
+| `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, error types of your own, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
 | `sync` | `Mutex`, `RWMutex` and `WaitGroup`: variables, fields, embedded fields and pointers |
 | `tla` | `Yield`, `Assume`, `Old` |
@@ -37,16 +37,26 @@ Semantics to know:
 - **`fmt` prints what Go prints**, `String` and `Error` methods included.
   It stops with `unsupported` where Go prints an address (a pointer inside
   a struct), and at `%T`, `%p` and `%#v`.
+- **An interface keeps the type of what it holds**, as in Go. A method call
+  runs the held type's method. `UserID(1)` and `OrderID(1)` differ in an
+  `any`, also as map keys. A nil pointer in an interface is not a nil
+  interface: a trace prints it as `(*T)(nil)`. Calling a method of a nil
+  interface, a failed `x.(T)`, comparing two interfaces that hold slices and
+  using one as a map key are runtime errors. A trace names the type where
+  the value alone does not show it: `int64(3)`, `UserID(1)`.
+- **Your own error types** work with `errors.Is` (their `Is` and `Unwrap`
+  methods are called) and `errors.As(err, &x)`. An `As` method, an `Unwrap`
+  that returns several errors and `errors.Join` are not supported yet.
 - **Aliasing is kept.** Two names for one map or one struct (through a
   pointer) see each other's changes, across steps too.
 - **Maps are iterated in key order**, not at random. A bug that needs
   Go's random map order is not found; sort the keys in the code if the
   order matters.
 - **Pointers and errors as map keys** are told apart by identity, as in Go,
-  on their own or inside a struct. They have no order, so `range` goes by
-  what they point to, then by when they were added. tla-go stops with
-  `unsupported` at a NaN key, and at keys that hold a channel, a timer, a
-  lock or an interface other than `error`.
+  on their own, inside a struct or in an interface. They have no order, so
+  `range` goes by what they point to, then by when they were added. tla-go
+  stops with `unsupported` at a NaN key, and at keys that hold a channel, a
+  timer or a lock.
 - **Integers wrap** at their type's size, as in Go. Integer division by
   zero is a runtime error.
 - **Closures capture variables, not values**, as in Go: a closure and the
@@ -85,8 +95,9 @@ Not supported yet: `sync.Cond`,
 `context`, `time.AfterFunc`, a receive inside an expression, library
 functions used as values (`strings.Map(unicode.ToUpper, s)`), method
 expressions (`T.M`), action parameters of function type (there is no set
-of every function to try), interfaces other than `error` (and type
-switches and assertions), generics (generic functions are skipped),
+of every function to try), action parameters of interface type without
+`//tla:values`, a lock used through an interface (`sync.Locker`), generics
+(generic functions are skipped),
 `goto`, calls to packages other than those listed above (including your
 own packages), the rest of `time` beyond the clock and timers (below),
 `math/rand`.
@@ -117,6 +128,7 @@ The translator covers what the native engine does, except:
 - variadic functions; error values and the `strings`, `strconv`, `fmt`,
   `slices` and `sort` functions;
 - function values (closures, functions kept in variables or fields);
+- interfaces, type switches and type assertions;
 - `func init()`;
 - the logical clock and `time.Time` (durations are ints and translate);
 - integer overflow (TLA+ integers don't wrap), and constants beyond 32

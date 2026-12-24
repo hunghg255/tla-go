@@ -45,7 +45,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 						body.define(id.Name, copyValue(val))
 					}
 				} else {
-					in.store(rs.Key, body, val)
+					in.store(rs.Key, body, val, in.typeOf(rs.X).Underlying().(*types.Chan).Elem())
 				}
 			}
 			continue
@@ -171,7 +171,8 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			in.spawn(s, sc)
 			f.PC++
 		case *ast.TypeSwitchStmt:
-			in.unsupported(s, "type switches")
+			f.PC++
+			in.typeSwitch(t, s, sc, label)
 		default:
 			in.unsupported(s, "the statement %T", s)
 		}
@@ -182,24 +183,11 @@ func (in *Interp) returnValues(t *Task, s *ast.ReturnStmt, sc *Scope) Tuple {
 	if len(s.Results) == 0 {
 		return nil
 	}
-	var vals Tuple
-	if len(s.Results) == 1 {
-		// evaluated once: the call in return f() has effects
-		v := in.evalMulti(s.Results[0], sc)
-		if tup, ok := v.(Tuple); ok {
-			vals = tup
-		} else {
-			vals = Tuple{copyValue(v)}
-		}
-	} else {
-		for _, r := range s.Results {
-			vals = append(vals, copyValue(in.eval(r, sc)))
-		}
-	}
-	if res := in.signature(t.Frames[0].Node).Results(); res.Len() == len(vals) {
-		for i := range vals {
-			vals[i] = in.typed(vals[i], res.At(i).Type(), s)
-		}
+	res := in.signature(t.Frames[0].Node).Results()
+	vs, ts := in.evalAll(s.Results, res.Len(), sc)
+	vals := Tuple(vs)
+	for i := range vals {
+		vals[i] = in.assignTo(vals[i], ts[i], res.At(i).Type(), s)
 	}
 	// Named results: write them back so deferred calls see and may change them.
 	names := resultNames(funcType(t.Frames[0].Node))
@@ -393,7 +381,7 @@ func (in *Interp) switchStmt(t *Task, s *ast.SwitchStmt, sc *Scope, label string
 				if in.evalBool(e, init) {
 					chosen = i
 				}
-			} else if in.binop(e, token.EQL, tag, in.eval(e, init), in.typeOf(s.Tag), nil).(bool) {
+			} else if in.compare(e, token.EQL, tag, in.eval(e, init), in.typeOf(s.Tag), in.typeOf(e)).(bool) {
 				chosen = i
 			}
 			if chosen >= 0 {
@@ -492,7 +480,7 @@ func (in *Interp) nextRange(t *Task, f *Frame) {
 		body := &Scope{Parent: outer}
 		f.Scopes = []*Scope{outer, body}
 		f.PC = 0
-		assignVar := func(e ast.Expr, v Value) {
+		assignVar := func(e ast.Expr, v Value, n int) {
 			if e == nil {
 				return
 			}
@@ -502,12 +490,40 @@ func (in *Interp) nextRange(t *Task, f *Frame) {
 				}
 				return
 			}
-			in.store(e, body, v)
+			in.store(e, body, v, rangeType(in.typeOf(s.X), n))
 		}
-		assignVar(s.Key, key)
-		assignVar(s.Value, val)
+		assignVar(s.Key, key, 0)
+		assignVar(s.Value, val, 1)
 		return
 	}
+}
+
+// rangeType is the type of the key (n is 0) or the value (1) of a range
+// over a t.
+func rangeType(t types.Type, n int) types.Type {
+	switch u := t.Underlying().(type) {
+	case *types.Map:
+		if n == 0 {
+			return u.Key()
+		}
+		return u.Elem()
+	case *types.Slice:
+		if n == 1 {
+			return u.Elem()
+		}
+	case *types.Array:
+		if n == 1 {
+			return u.Elem()
+		}
+	case *types.Basic:
+		if u.Info()&types.IsInteger != 0 {
+			return t
+		}
+		if n == 1 {
+			return types.Typ[types.Int32]
+		}
+	}
+	return types.Typ[types.Int]
 }
 
 // ---- simple statements ----
@@ -539,32 +555,14 @@ func (in *Interp) assign(s *ast.AssignStmt, sc *Scope) {
 		in.update(s, s.Lhs[0], sc, op, func(Value) Value { return in.eval(s.Rhs[0], sc) })
 		return
 	}
-	places := make([]func(Value), len(s.Lhs))
+	places := make([]func(Value, types.Type), len(s.Lhs))
 	for i, l := range s.Lhs {
 		if id, ok := l.(*ast.Ident); ok && s.Tok == token.DEFINE && (id.Name == "_" || in.m.Info.Defs[id] != nil) {
 			continue // a new variable
 		}
 		places[i] = in.place(l, sc)
 	}
-	var vals []Value
-	if len(s.Lhs) > 1 && len(s.Rhs) == 1 {
-		switch r := ast.Unparen(s.Rhs[0]).(type) {
-		case *ast.IndexExpr:
-			vals = in.index(r, sc, true).(Tuple)
-		case *ast.TypeAssertExpr:
-			in.unsupported(r, "type assertions")
-		default:
-			tup, ok := in.evalMulti(r, sc).(Tuple)
-			if !ok || len(tup) != len(s.Lhs) {
-				in.unsupported(s, "this assignment")
-			}
-			vals = tup
-		}
-	} else {
-		for _, r := range s.Rhs {
-			vals = append(vals, copyValue(in.eval(r, sc)))
-		}
-	}
+	vals, ts := in.evalAll(s.Rhs, len(s.Lhs), sc)
 	for i, l := range s.Lhs {
 		if s.Tok == token.DEFINE {
 			id := l.(*ast.Ident)
@@ -572,11 +570,11 @@ func (in *Interp) assign(s *ast.AssignStmt, sc *Scope) {
 				continue
 			}
 			if in.m.Info.Defs[id] != nil { // a new variable
-				sc.define(id.Name, copyValue(vals[i]))
+				sc.define(id.Name, vals[i])
 				continue
 			}
 		}
-		places[i](vals[i])
+		places[i](vals[i], ts[i])
 	}
 }
 
@@ -600,20 +598,13 @@ func (in *Interp) decl(s *ast.DeclStmt, sc *Scope) {
 	}
 	for _, spec := range gd.Specs {
 		vs := spec.(*ast.ValueSpec)
-		var vals []Value
-		if len(vs.Values) == 1 && len(vs.Names) > 1 {
-			vals = in.evalMulti(vs.Values[0], sc).(Tuple)
-		} else {
-			for _, v := range vs.Values {
-				vals = append(vals, copyValue(in.eval(v, sc)))
-			}
-		}
+		vals, ts := in.evalAll(vs.Values, len(vs.Names), sc)
 		for i, n := range vs.Names {
 			if n.Name == "_" {
 				continue
 			}
 			if i < len(vals) {
-				sc.define(n.Name, in.typed(vals[i], in.m.Info.Defs[n].Type(), n))
+				sc.define(n.Name, in.assignTo(vals[i], ts[i], in.m.Info.Defs[n].Type(), n))
 			} else {
 				sc.define(n.Name, in.Zero(in.m.Info.Defs[n].Type(), n))
 			}

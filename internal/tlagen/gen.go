@@ -120,8 +120,12 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 		g.fail(n, "sync.RWMutex (it runs in the native engine only)")
 	}
 	for i, v := range m.Vars {
-		if hasFunc(v.Obj.Type(), map[types.Type]bool{}) {
-			g.fail(&ast.Ident{NamePos: v.Obj.Pos(), Name: v.Name}, "function values (the variable %s holds a function)", v.Name)
+		at := &ast.Ident{NamePos: v.Obj.Pos(), Name: v.Name}
+		if holds(v.Obj.Type(), isFunc, map[types.Type]bool{}) {
+			g.fail(at, "function values (the variable %s holds a function)", v.Name)
+		}
+		if holds(v.Obj.Type(), types.IsInterface, map[types.Type]bool{}) {
+			g.fail(at, "interfaces, error included (the variable %s holds one)", v.Name)
 		}
 		g.globals = append(g.globals, tlaName(v.Name))
 		if model.IsMutex(v.Obj.Type()) {
@@ -131,29 +135,36 @@ func Generate(m *model.Model, in *interp.Interp, opts Options) (out *Output, err
 	return g.module(), nil
 }
 
-// hasFunc reports whether values of type t can hold a function.
-func hasFunc(t types.Type, seen map[types.Type]bool) bool {
+func isFunc(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Signature)
+	return ok
+}
+
+// holds reports whether a value of type t is, or can have inside it, one of
+// a type that is says yes to.
+func holds(t types.Type, is func(types.Type) bool, seen map[types.Type]bool) bool {
 	if seen[t] {
 		return false
 	}
+	if is(t) {
+		return true
+	}
 	seen[t] = true
 	switch u := t.Underlying().(type) {
-	case *types.Signature:
-		return true
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
-			if hasFunc(u.Field(i).Type(), seen) {
+			if holds(u.Field(i).Type(), is, seen) {
 				return true
 			}
 		}
 	case *types.Slice:
-		return hasFunc(u.Elem(), seen)
+		return holds(u.Elem(), is, seen)
 	case *types.Array:
-		return hasFunc(u.Elem(), seen)
+		return holds(u.Elem(), is, seen)
 	case *types.Map:
-		return hasFunc(u.Key(), seen) || hasFunc(u.Elem(), seen)
+		return holds(u.Key(), is, seen) || holds(u.Elem(), is, seen)
 	case *types.Pointer:
-		return hasFunc(u.Elem(), seen)
+		return holds(u.Elem(), is, seen)
 	}
 	return false
 }

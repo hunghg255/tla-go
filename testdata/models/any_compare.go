@@ -1,8 +1,8 @@
-// want: unsupported
+// want: pass 2
 // tlc: skip (interfaces are not translated to TLA+)
 package m
 
-// In Go these differ, because their types do.
+// UserID(1) and OrderID(1) differ in an interface, because their types do.
 
 type UserID int
 type OrderID int

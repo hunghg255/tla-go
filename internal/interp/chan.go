@@ -223,7 +223,7 @@ func (in *Interp) cases(s ast.Stmt, sc *Scope) (cases []CommCase, hasDefault boo
 		if send, ok := c.(*ast.SendStmt); ok {
 			ch := in.chanOf(send.Chan, sc)
 			et := in.typeOf(send.Chan).Underlying().(*types.Chan).Elem()
-			return CommCase{Ch: ch, Send: true, Val: in.typed(copyValue(in.eval(send.Value, sc)), et, send.Value)}
+			return CommCase{Ch: ch, Send: true, Val: in.evalTo(send.Value, sc, et)}
 		}
 		r := recvExpr(c)
 		if r == nil {
@@ -426,21 +426,22 @@ func (in *Interp) makeChan(call *ast.CallExpr, t *types.Chan, sc *Scope) Value {
 // recvStmt completes a receive statement: it stores what was received.
 func (in *Interp) storeRecv(s ast.Stmt, sc *Scope, val Value, ok bool) {
 	vals := []Value{val, ok}
+	ts := []types.Type{in.typeOf(recvExpr(s).X).Underlying().(*types.Chan).Elem(), types.Typ[types.Bool]}
 	switch s := s.(type) {
 	case *ast.AssignStmt:
-		in.assignValues(s.Lhs, s.Tok, vals, sc)
+		in.assignValues(s.Lhs, s.Tok, vals, ts, sc)
 	case *ast.DeclStmt:
 		vs := s.Decl.(*ast.GenDecl).Specs[0].(*ast.ValueSpec)
 		for i, n := range vs.Names {
 			if n.Name != "_" {
-				sc.define(n.Name, in.typed(copyValue(vals[i]), in.m.Info.Defs[n].Type(), n))
+				sc.define(n.Name, in.assignTo(copyValue(vals[i]), ts[i], in.m.Info.Defs[n].Type(), n))
 			}
 		}
 	}
 }
 
 // assignValues assigns received values: = stores, := declares the new names.
-func (in *Interp) assignValues(lhs []ast.Expr, tok token.Token, vals []Value, sc *Scope) {
+func (in *Interp) assignValues(lhs []ast.Expr, tok token.Token, vals []Value, ts []types.Type, sc *Scope) {
 	for i, l := range lhs {
 		if id, ok := l.(*ast.Ident); ok && id.Name == "_" {
 			continue
@@ -448,11 +449,11 @@ func (in *Interp) assignValues(lhs []ast.Expr, tok token.Token, vals []Value, sc
 		if tok == token.DEFINE {
 			id := l.(*ast.Ident)
 			if obj := in.m.Info.Defs[id]; obj != nil {
-				sc.define(id.Name, in.typed(copyValue(vals[i]), obj.Type(), id))
+				sc.define(id.Name, copyValue(vals[i]))
 				continue
 			}
 		}
-		in.store(l, sc, vals[i])
+		in.store(l, sc, vals[i], ts[i])
 	}
 }
 

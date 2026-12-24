@@ -212,7 +212,10 @@ func fuzzCompare(m *model.Model, in *interp.Interp, s *interp.State, actions [2]
 				_, msg, _ = strings.Cut(msg, ": ")
 				msg = strings.ReplaceAll(msg, "\n", " ")
 				// which of two failures in one expression comes first is Go's choice
-				runtimeError := strings.Contains(event, "runtime error") || strings.Contains(event, "nil map")
+				runtimeError := false
+				for _, s := range []string{"runtime error", "nil map", "interface conversion", "value method"} {
+					runtimeError = runtimeError || strings.Contains(event, s)
+				}
 				if !strings.HasPrefix(event, "E panic") || runtimeError == strings.HasPrefix(msg, "panic") {
 					res.diff = fmt.Sprintf("%s: the interpreter fails with %q, Go gives %q", m.Actions[a].Name, msg, event)
 				}

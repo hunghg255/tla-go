@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"errors"
 	"go/ast"
 	"go/types"
 	"math"
@@ -75,31 +76,14 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 		if sel == nil || sel.Kind() != types.MethodVal {
 			in.unsupported(call, "calling %s", f.Sel.Name)
 		}
-		method := sel.Obj().(*types.Func)
-		recvType := sel.Recv()
-		if p, ok := recvType.(*types.Pointer); ok {
-			recvType = p.Elem()
-		}
 		if name := syncMethod(sel); name != "" {
-			return in.syncCall(call, name, method.Name(), in.syncObj(call, f, sel, sc))
+			return in.syncCall(call, name, f.Sel.Name, in.syncObj(call, f, sel, sc))
 		}
-		decl := in.m.Funcs[method]
-		if decl == nil && isTimerPtr(sel.Recv()) {
-			named := recvType.(*types.Named)
-			return &callable{kind: callLib, name: "time." + named.Obj().Name() + "." + method.Name(), recv: in.eval(f.X, sc)}
+		method := sel.Obj().(*types.Func)
+		if isInterface(recvType(method)) {
+			return in.dispatch(call, in.embedded(call, f, sel, sc), method)
 		}
-		if decl == nil && method.Pkg() != nil && method.Pkg().Path() == "time" {
-			if named, ok := recvType.(*types.Named); ok {
-				return &callable{kind: callLib, name: "time." + named.Obj().Name() + "." + method.Name(), recv: in.receiver(call, f, sel, sc)}
-			}
-		}
-		if decl == nil {
-			if method.Name() == "Error" {
-				return &callable{kind: callErrorMethod, recv: in.eval(f.X, sc)}
-			}
-			in.unsupported(call, "the method %s", method.FullName())
-		}
-		return &callable{kind: callUser, decl: decl, recv: in.receiver(call, f, sel, sc)}
+		return in.method(call, method, in.receiver(call, f, sel, sc))
 	}
 	return in.funcCallable(call, in.eval(fun, sc))
 }
@@ -120,13 +104,22 @@ func (in *Interp) isFuncName(e ast.Expr) bool {
 // receiver evaluates the receiver of x.M: it walks embedded fields, then
 // takes the receiver's address or copies it, as the method wants.
 func (in *Interp) receiver(at ast.Node, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
-	method := sel.Obj().(*types.Func)
+	return in.asReceiver(at, in.embedded(at, f, sel, sc), sel.Obj().(*types.Func))
+}
+
+// embedded evaluates x of x.M, or the embedded field of x that has M.
+func (in *Interp) embedded(at ast.Node, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
 	recv := in.eval(f.X, sc)
 	idx := sel.Index()
 	for _, i := range idx[:len(idx)-1] {
 		recv = in.field(at, recv, i)
 	}
-	_, wantPtr := method.Type().(*types.Signature).Recv().Type().(*types.Pointer)
+	return recv
+}
+
+// asReceiver is the receiver method gets when it is called on recv.
+func (in *Interp) asReceiver(at ast.Node, recv Value, method *types.Func) Value {
+	_, wantPtr := recvType(method).(*types.Pointer)
 	switch r := recv.(type) {
 	case *StructVal:
 		if wantPtr {
@@ -214,25 +207,31 @@ func (in *Interp) freeVars(lit *ast.FuncLit) []string {
 	return names
 }
 
-// args evaluates a call's arguments, spreading f(g()) where g has several results.
+// args evaluates a call's arguments as its parameters' types, spreading
+// f(g()) where g has several results.
 func (in *Interp) args(call *ast.CallExpr, sc *Scope) []Value {
 	if len(call.Args) == 1 {
 		v := in.evalMulti(call.Args[0], sc)
 		if t, ok := v.(Tuple); ok {
-			return t
+			ts := in.typeOf(call.Args[0]).(*types.Tuple)
+			out := make([]Value, len(t))
+			for i, v := range t {
+				out[i] = in.assignTo(v, ts.At(i).Type(), in.paramType(call, i), call.Args[0])
+			}
+			return out
 		}
-		return []Value{copyValue(v)}
+		return []Value{in.assignTo(copyValue(v), in.typeOf(call.Args[0]), in.paramType(call, 0), call.Args[0])}
 	}
 	out := make([]Value, len(call.Args))
 	for i, a := range call.Args {
-		out[i] = copyValue(in.eval(a, sc))
+		out[i] = in.evalTo(a, sc, in.paramType(call, i))
 	}
 	return out
 }
 
 func (in *Interp) call(call *ast.CallExpr, sc *Scope) Value {
 	if tv, ok := in.m.Info.Types[call.Fun]; ok && tv.IsType() {
-		return in.convert(call, in.eval(call.Args[0], sc), tv.Type)
+		return in.convert(call, in.eval(call.Args[0], sc), in.typeOf(call.Args[0]), tv.Type)
 	}
 	fn := in.resolve(call, sc)
 	switch fn.kind {
@@ -242,6 +241,8 @@ func (in *Interp) call(call *ast.CallExpr, sc *Scope) Value {
 		switch fn.name {
 		case "tla.Yield":
 			in.unsupported(call, "tla.Yield can only be a statement of its own in an action, not inside a helper function or a rule")
+		case "errors.As":
+			return in.errorsAs(call, sc)
 		case "tla.Old":
 			if in.old == nil {
 				in.unsupported(call, "tla.Old outside a //tla:always rule")
@@ -342,7 +343,7 @@ func (in *Interp) newCallTask(fn ast.Node, recv Value, args []Value, at ast.Node
 	}
 	for i := 0; i < params.Len(); i++ {
 		if i < len(args) {
-			sc.define(params.At(i).Name(), in.typed(args[i], params.At(i).Type(), at))
+			sc.define(params.At(i).Name(), args[i])
 		}
 	}
 	results := sig.Results()
@@ -408,8 +409,8 @@ func toFloat[T int64 | uint64](x T, t types.Type) float64 {
 	return float64(x)
 }
 
-func (in *Interp) convert(at ast.Node, v Value, t types.Type) Value {
-	v = in.typed(v, t, at)
+func (in *Interp) convert(at ast.Node, v Value, from, t types.Type) Value {
+	v = in.assignTo(v, from, t, at)
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		info := u.Info()
@@ -599,7 +600,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 				if lit, ok := a.(*ast.CompositeLit); ok && lit.Type == nil {
 					v = in.compositeLit(lit, et, sc)
 				} else {
-					v = in.typed(copyValue(in.eval(a, sc)), et, a)
+					v = in.evalTo(a, sc, et)
 				}
 				vals = append(vals, v)
 			}
@@ -621,8 +622,10 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		return Tuple{}
 	case "delete":
 		m, _ := in.eval(call.Args[0], sc).(*MapObj)
+		k := in.evalTo(call.Args[1], sc, in.typeOf(call.Args[0]).Underlying().(*types.Map).Key())
+		in.checkKey(k, call.Args[1])
 		if m != nil {
-			if e := in.same.find(m, in.eval(call.Args[1], sc)); e != nil {
+			if e := in.same.find(m, k); e != nil {
 				delete(m.Entries, keyString(e.Key))
 			}
 		}
@@ -702,14 +705,8 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		}
 		return best
 	case "panic":
-		v := in.eval(call.Args[0], sc)
-		msg := Format(v)
-		if s, ok := v.(string); ok {
-			msg = s
-		} else if e, ok := v.(*ErrorObj); ok && e != nil {
-			msg = e.Msg
-		}
-		panic(&Refusal{Pos: in.m.Pos(call.Pos()), Msg: msg, Value: v})
+		v := in.evalTo(call.Args[0], sc, types.Universe.Lookup("any").Type())
+		panic(&Refusal{Pos: in.m.Pos(call.Pos()), Msg: in.panicMessage(call, v), Value: v, call: call, globals: in.globals})
 	case "print", "println":
 		for _, a := range call.Args {
 			in.eval(a, sc)
@@ -721,6 +718,12 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 }
 
 // ---- library ----
+
+// what strconv's errors wrap
+var (
+	errSyntax = &ErrorObj{Msg: strconv.ErrSyntax.Error()}
+	errRange  = &ErrorObj{Msg: strconv.ErrRange.Error()}
+)
 
 func strArg(v Value) string { s, _ := v.(string); return s }
 
@@ -824,36 +827,37 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	case "strconv.Atoi":
 		n, err := strconv.Atoi(s(0))
 		if err != nil {
-			return Tuple{int64(0), &ErrorObj{Msg: err.Error()}}
+			wrap := errSyntax
+			if errors.Is(err, strconv.ErrRange) {
+				wrap = errRange
+			}
+			return Tuple{int64(n), &ErrorObj{Msg: err.Error(), Wrap: wrap}} // the nearest int, if out of range
 		}
 		return Tuple{int64(n), Nil{}}
 	case "errors.New":
 		return &ErrorObj{Msg: s(0)}
 	case "errors.Is":
-		return in.same.errorIs(a[0], a[1])
+		return in.errorIs(call, a[0], a[1])
 	case "errors.Unwrap":
-		if e, ok := a[0].(*ErrorObj); ok && e != nil && e.Wrap != nil {
-			return e.Wrap
-		}
-		return Nil{}
+		return in.unwrap(call, a[0], false)
 	case "fmt.Sprintf":
-		return in.sprintf(call, s(0), a[1:], in.argTypes(call, len(a))[1:])
+		return in.sprintf(call, s(0), fmtArgs(call, a, 1))
 	case "fmt.Sprint", "fmt.Sprintln":
-		return in.sprint(call, a, in.argTypes(call, len(a)), name == "fmt.Sprintln")
+		return in.sprint(call, fmtArgs(call, a, 0), name == "fmt.Sprintln")
 	case "fmt.Errorf":
-		return in.errorf(call, s(0), a[1:], in.argTypes(call, len(a))[1:])
+		return in.errorf(call, s(0), fmtArgs(call, a, 1))
 	case "fmt.Println", "fmt.Printf", "fmt.Print":
 		return Tuple{}
 	case "slices.Contains":
 		for _, e := range a[0].(SliceVal).elems() {
-			if in.same.equal(e, a[1]) {
+			if in.equal(call, e, a[1]) {
 				return true
 			}
 		}
 		return false
 	case "slices.Index":
 		for i, e := range a[0].(SliceVal).elems() {
-			if in.same.equal(e, a[1]) {
+			if in.equal(call, e, a[1]) {
 				return int64(i)
 			}
 		}
@@ -874,7 +878,8 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		}
 		return Tuple{}
 	case "sort.Slice", "sort.SliceStable":
-		sl, ok := a[0].(SliceVal)
+		x, _ := a[0].(IfaceVal)
+		sl, ok := x.Val.(SliceVal)
 		if !ok {
 			in.unsupported(call, "%s on %s", name, Format(a[0]))
 		}
@@ -921,21 +926,4 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	}
 	in.unsupported(call, "the library function %s", name)
 	return nil
-}
-
-// ErrorIs is errors.Is on two values.
-func ErrorIs(err, target Value) bool { return identity(nil).errorIs(err, target) }
-
-func (id identity) errorIs(err, target Value) bool {
-	for cur := err; !isNilValue(cur); {
-		if id.equal(cur, target) {
-			return true
-		}
-		e, ok := cur.(*ErrorObj)
-		if !ok {
-			break
-		}
-		cur = e.Wrap
-	}
-	return isNilValue(err) && isNilValue(target)
 }

@@ -65,8 +65,9 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] Function values and closures (variables captured by reference,
       per-iteration loop variables), with `slices.SortFunc`, `sort.Slice`
       and their stable forms running Go's own sort. Native engine only.
-- [ ] Interfaces other than `error`, type switches and assertions,
-      generics.
+- [x] Interfaces, type switches and assertions, error types of your own
+      with `errors.Is` and `errors.As`. Native engine only.
+- [ ] Generics.
 - [ ] Checks: an exported `func() error` as a rule that must return nil
       (tla-py's checks that only have to run).
 
