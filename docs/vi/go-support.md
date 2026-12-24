@@ -42,6 +42,11 @@ Những điểm ngữ nghĩa cần biết:
 - **Map được duyệt theo thứ tự key**, không ngẫu nhiên. Bug cần thứ tự map ngẫu
   nhiên của Go sẽ không được tìm ra; hãy sắp xếp key trong code nếu thứ tự quan
   trọng.
+- **Con trỏ và error làm key của map** được phân biệt theo danh tính, như trong
+  Go, dù đứng riêng hay nằm trong struct. Chúng không có thứ tự, nên `range` đi
+  theo nội dung chúng trỏ tới, rồi theo lúc được thêm vào. tla-go dừng với
+  `unsupported` ở key NaN, và ở key chứa channel, timer, khoá hoặc interface
+  ngoài `error`.
 - **Số nguyên tràn vòng** theo kích thước của kiểu, như trong Go. Chia số nguyên
   cho 0 là lỗi runtime.
 - **Closure bắt biến, không bắt giá trị**, như trong Go: closure và hàm tạo ra

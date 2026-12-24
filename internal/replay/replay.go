@@ -661,16 +661,22 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		sort.Slice(keys, func(i, j int) bool { return tlaLess(keys[i], keys[j]) })
 		b.WriteString("{")
 		tlaInside(b, v, func() {
-			for i, k := range keys {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				tlaFmt(b, k)
-				b.WriteString(": ")
+			var parts []string
+			byText := false
+			for _, k := range keys {
+				var p strings.Builder
+				tlaFmt(&p, k)
+				p.WriteString(": ")
 				e := reflect.New(v.Type().Elem()).Elem() // addressable, to read locks and unexported fields
 				e.Set(v.MapIndex(k))
-				tlaFmt(b, e)
+				tlaFmt(&p, e)
+				parts = append(parts, p.String())
+				byText = byText || tlaHoldsPointer(k)
 			}
+			if byText {
+				sort.Strings(parts)
+			}
+			b.WriteString(strings.Join(parts, ", "))
 		})
 		b.WriteString("}")
 	case reflect.Struct:
@@ -740,6 +746,31 @@ func tlaList(b *strings.Builder, v reflect.Value) {
 		}
 		tlaFmt(b, v.Index(i))
 	}
+}
+
+// tlaHoldsPointer reports whether a map key is, or has inside it, a pointer
+// or an interface: such keys have no order, so a trace sorts their text.
+func tlaHoldsPointer(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return true
+	case reflect.Struct:
+		if v.Type() == reflect.TypeOf(time.Time{}) {
+			return false
+		}
+		for i := 0; i < v.NumField(); i++ {
+			if tlaHoldsPointer(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Array:
+		for i := 0; i < v.Len(); i++ {
+			if tlaHoldsPointer(v.Index(i)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func tlaLess(a, b reflect.Value) bool {

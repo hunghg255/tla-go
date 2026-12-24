@@ -61,13 +61,17 @@ type ErrorObj struct {
 // MutexObj is a sync.Mutex.
 type MutexObj struct{ Held bool }
 
-// MapObj is a map. Entries are kept by a canonical key string.
+// MapObj is a map. Entries are kept by their key's keyString.
 type MapObj struct {
 	Entries map[string]*MapEntry
+	added   int // entries ever added, to number them
 }
 
 // MapEntry is one key and value of a map.
-type MapEntry struct{ Key, Val Value }
+type MapEntry struct {
+	Key, Val Value
+	seq      int // when it was added: the order of keys that look the same
+}
 
 // Tuple holds the results of a call with several results.
 type Tuple []Value
@@ -103,7 +107,21 @@ func (f *FuncVal) Name() string {
 
 func newMap() *MapObj { return &MapObj{Entries: map[string]*MapEntry{}} }
 
-// SortedEntries returns the entries of a map ordered by key.
+// put sets the value of a key.
+func (m *MapObj) put(k, v Value) {
+	key := keyString(k)
+	if e, ok := m.Entries[key]; ok {
+		e.Val = v
+		return
+	}
+	m.added++
+	m.Entries[key] = &MapEntry{Key: k, Val: v, seq: m.added}
+}
+
+// SortedEntries returns the entries of a map ordered by key. Keys that hold
+// a pointer or an error have no order in Go: they are ordered by what they
+// point to, then by when they were added, never by address, so that a state
+// is encoded and a range loop runs the same way every time.
 func (m *MapObj) SortedEntries() []*MapEntry {
 	if m == nil {
 		return nil
@@ -112,8 +130,73 @@ func (m *MapObj) SortedEntries() []*MapEntry {
 	for _, e := range m.Entries {
 		out = append(out, e)
 	}
-	sort.Slice(out, func(i, j int) bool { return compareValues(out[i].Key, out[j].Key) < 0 })
+	if len(out) < 2 {
+		return out
+	}
+	byContent := false
+	for _, e := range out {
+		byContent = byContent || holdsPointer(e.Key)
+	}
+	if !byContent {
+		sort.Slice(out, func(i, j int) bool { return compareValues(out[i].Key, out[j].Key) < 0 })
+		return out
+	}
+	content := make(map[*MapEntry]string, len(out))
+	for _, e := range out {
+		enc := newEncoder(nil)
+		enc.value(e.Key)
+		content[e] = string(enc.buf)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if a, b := content[out[i]], content[out[j]]; a != b {
+			return a < b
+		}
+		return out[i].seq < out[j].seq
+	})
 	return out
+}
+
+// holdsPointer reports whether a map key is, or has inside it, a pointer or
+// an error, nil ones included: keys that Go tells apart by address.
+func holdsPointer(v Value) bool {
+	switch v := v.(type) {
+	case PtrVal, *ErrorObj, Nil:
+		return true
+	case *StructVal:
+		for _, f := range v.Fields {
+			if holdsPointer(f) {
+				return true
+			}
+		}
+	case *ArrayVal:
+		for _, e := range v.Elems {
+			if holdsPointer(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// holdsNaN reports whether a map key is, or has inside it, a NaN.
+func holdsNaN(v Value) bool {
+	switch v := v.(type) {
+	case float64:
+		return math.IsNaN(v)
+	case *StructVal:
+		for _, f := range v.Fields {
+			if holdsNaN(f) {
+				return true
+			}
+		}
+	case *ArrayVal:
+		for _, e := range v.Elems {
+			if holdsNaN(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s SliceVal) elems() []Value {
@@ -123,7 +206,9 @@ func (s SliceVal) elems() []Value {
 	return s.Arr.Elems[s.Off : s.Off+s.Len]
 }
 
-// keyString is a canonical string for a comparable value, used as map key.
+// keyString is a string for a comparable value, used as map key: two values
+// have the same one exactly when they are ==. A pointer's is its address, so
+// cloning a map works its keys out again.
 func keyString(v Value) string {
 	var b strings.Builder
 	writeKey(&b, v)
@@ -131,6 +216,10 @@ func keyString(v Value) string {
 }
 
 func writeKey(b *strings.Builder, v Value) {
+	if isNilValue(v) {
+		b.WriteString("nil")
+		return
+	}
 	switch v := v.(type) {
 	case int64:
 		b.WriteString("i")
@@ -152,8 +241,6 @@ func writeKey(b *strings.Builder, v Value) {
 		}
 	case string:
 		b.WriteString(strconv.Quote(v))
-	case Nil:
-		b.WriteString("nil")
 	case *StructVal:
 		b.WriteString("{")
 		for _, f := range v.Fields {
@@ -444,14 +531,20 @@ func (p *printer) format(v Value) {
 		}
 		b.WriteString("{")
 		if p.enter(v) {
-			for i, e := range v.SortedEntries() {
-				if i > 0 {
-					b.WriteString(", ")
-				}
-				p.format(e.Key)
-				b.WriteString(": ")
-				p.format(e.Val)
+			byText := false
+			var parts []string
+			for _, e := range v.SortedEntries() {
+				q := &printer{b: &strings.Builder{}, path: p.path}
+				q.format(e.Key)
+				q.b.WriteString(": ")
+				q.format(e.Val)
+				parts = append(parts, q.b.String())
+				byText = byText || holdsPointer(e.Key)
 			}
+			if byText { // the order the compiled code can print them in, too
+				sort.Strings(parts)
+			}
+			b.WriteString(strings.Join(parts, ", "))
 			p.leave()
 		}
 		b.WriteString("}")

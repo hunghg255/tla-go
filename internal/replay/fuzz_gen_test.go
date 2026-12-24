@@ -57,6 +57,11 @@ const (
 
 func (l Level) String() string { return "level" + strconv.Itoa(int(l)) }
 
+type Ref struct {
+	P *S
+	N int
+}
+
 func (s S) Sum(n int) int     { s.A += n; s.C[0]++; return s.A + s.C[0] + s.C[1] }
 func (s *S) Add(n int) int    { s.A += n; s.C[n&1]++; return s.A }
 func (k K) Key() string       { return k.Y + strconv.Itoa(k.X) }
@@ -88,6 +93,9 @@ var (
 	gm             = map[string]int{"a": 1, "b": 2}
 	gms            = map[K]S{{1, "x"}: {A: 5}}
 	gml            = map[int][]int{1: {1, 2}}
+	gmp            = map[*S]int{gp: 1, {A: 9}: 2, {A: 9}: 3}
+	gmr            = map[Ref]int{{gp, 1}: 1}
+	gme            = map[error]int{errBase: 1}
 	gmn    map[string]int
 	gss            = []S{{A: 1}, {A: 2, D: "z"}}
 	gstr           = []string{"q", "p"}
@@ -159,7 +167,7 @@ var fuzzGlobals = []fvar{
 	{name: "gl", typ: "Level"}, {name: "gst", typ: "S"}, {name: "gp", typ: "*S"}, {name: "gq", typ: "*S"},
 	{name: "gsl", typ: "[]int"}, {name: "gsm", typ: "[]int"}, {name: "garr", typ: "[3]int"},
 	{name: "gm", typ: "map[string]int"}, {name: "gmn", typ: "map[string]int"}, {name: "gms", typ: "map[K]S"},
-	{name: "gml", typ: "map[int][]int"}, {name: "gss", typ: "[]S"}, {name: "gstr", typ: "[]string"},
+	{name: "gml", typ: "map[int][]int"}, {name: "gmp", typ: "map[*S]int"}, {name: "gmr", typ: "map[Ref]int"}, {name: "gme", typ: "map[error]int"}, {name: "gss", typ: "[]S"}, {name: "gstr", typ: "[]string"},
 	{name: "gn", typ: "*Node"}, {name: "gk", typ: "K"}, {name: "gfn", typ: "func(int) int"}, {name: "gerr", typ: "error"},
 	{name: "gmat", typ: "[2][2]int"},
 }
@@ -204,7 +212,7 @@ func (g *fuzzer) variable(t string, assign bool) string {
 func (g *fuzzer) anyType() string {
 	return g.pick("int", "int", "int", "int8", "uint8", "int32", "uint32", "int64", "uint64", "float64", "float32", "string", "string",
 		"bool", "Level", "S", "*S", "[]int", "[]int", "[3]int", "map[string]int", "map[K]S", "map[int][]int", "[]S",
-		"[]string", "*Node", "K", "func(int) int", "error", "[2][2]int")
+		"map[*S]int", "map[Ref]int", "map[error]int", "[]string", "*Node", "K", "func(int) int", "error", "[2][2]int")
 }
 
 // index is a small index, now and then one that is out of range.
@@ -221,6 +229,19 @@ func (g *fuzzer) index(n, d int) string {
 }
 
 func (g *fuzzer) key(d int) string { return g.pick(`"a"`, `"b"`, `"c"`, "gt", g.expr("string", d-1)) }
+
+// pointerKey is a key of a map whose keys Go tells apart by address.
+func (g *fuzzer) pointerKey(t string) string {
+	switch t {
+	case "map[*S]int":
+		return g.expr("*S", 1)
+	case "map[Ref]int":
+		return g.f("Ref{%s, %d}", g.expr("*S", 1), g.r.Intn(2))
+	}
+	return g.expr("error", 1)
+}
+
+func (g *fuzzer) pointerMap() string { return g.pick("map[*S]int", "map[Ref]int", "map[error]int") }
 
 func (g *fuzzer) expr(t string, d int) string {
 	if v := g.variable(t, false); v != "" && (d <= 0 || g.one(3)) {
@@ -290,6 +311,8 @@ func (g *fuzzer) expr(t string, d int) string {
 		return g.pick("gms", g.f("map[K]S{%s: %s}", g.expr("K", d-1), g.expr("S", d-1)))
 	case "map[int][]int":
 		return g.pick("gml", g.f("map[int][]int{%s: %s}", g.expr("int", d-1), g.expr("[]int", d-1)))
+	case "map[*S]int", "map[Ref]int", "map[error]int":
+		return g.pick(g.variable(t, false), g.f("%s{}", t), g.f("%s{%s: %s}", t, g.pointerKey(t), g.expr("int", d-1)))
 	case "func(int) int":
 		if g.one(10) {
 			return "nil"
@@ -317,7 +340,7 @@ func (g *fuzzer) intExpr(t string, d int) string {
 	sub := func() string { return paren(g.expr(t, d-1)) }
 	if t == "int" && !g.one(3) {
 		n := func() string { return g.expr("int", d-1) }
-		switch g.r.Intn(18) {
+		switch g.r.Intn(20) {
 		case 0:
 			return g.f("len(%s)", g.expr(g.pick("string", "[]int", "map[string]int", "[]S", "[3]int", "[]string", "map[int][]int"), d-1))
 		case 1:
@@ -354,6 +377,11 @@ func (g *fuzzer) intExpr(t string, d int) string {
 			return g.f("gml[%s][%s]", g.pick("1", "1", n()), g.index(2, d))
 		case 17:
 			return g.f("len(%s.E)", g.expr("S", 0))
+		case 18:
+			t := g.pointerMap()
+			return g.f("%s[%s]", g.variable(t, false), g.pointerKey(t))
+		case 19:
+			return g.f("len(%s)", g.variable(g.pointerMap(), false))
 		}
 	}
 	switch g.r.Intn(9) {
@@ -411,7 +439,7 @@ func (g *fuzzer) stringExpr(d int) string {
 
 func (g *fuzzer) format(d int) string {
 	t := g.anyType()
-	for t == "func(int) int" || t == "*S" || t == "*Node" { // these print as addresses
+	for t == "func(int) int" || t == "*S" || t == "*Node" || t == "map[*S]int" || t == "map[Ref]int" || t == "map[error]int" { // these print as addresses
 		t = g.anyType()
 	}
 	x := g.expr(t, d-1)
@@ -534,7 +562,19 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		g.compound(b)
 		return
 	}
-	switch g.r.Intn(27) {
+	switch g.r.Intn(30) {
+	case 27, 28:
+		t := g.pointerMap()
+		m := g.variable(t, false)
+		w("if len(%s) < 5 { %s[%s] %s %s }", m, m, g.pointerKey(t), g.pick("=", "+="), g.expr("int", 2))
+	case 29:
+		t := g.pointerMap()
+		m, k, v := g.variable(t, false), g.fresh(), g.fresh()
+		if g.one(2) {
+			w("delete(%s, %s)", m, g.pointerKey(t))
+		} else {
+			w("for %s, %s := range %s { gi ^= %s; %s[%s]++ }", k, v, m, v, m, k)
+		}
 	case 0, 1, 2: // a new variable
 		t, name := g.anyType(), g.fresh()
 		switch g.r.Intn(3) {
