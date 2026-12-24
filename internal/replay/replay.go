@@ -293,6 +293,8 @@ func goLiteral(v interp.Value, t types.Type, qual types.Qualifier) (string, erro
 		return fmt.Sprintf("%s(%s)", tname, strconv.Quote(v)), nil
 	case interp.Nil:
 		return "nil", nil
+	case interp.IfaceVal:
+		return goLiteral(v.Val, v.T.Type, qual)
 	case interp.SliceVal:
 		if v.Arr == nil {
 			return "nil", nil
@@ -537,7 +539,6 @@ func tlaRule(name string, f func() bool) {
 	tlaEmit(fmt.Sprint("R ", name, " ", f()))
 }
 
-var tlaErrorType = reflect.TypeOf((*error)(nil)).Elem()
 var tlaMutexType = reflect.TypeOf(sync.Mutex{})
 var tlaRWMutexType = reflect.TypeOf(sync.RWMutex{})
 
@@ -707,11 +708,33 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 			b.WriteString("nil")
 			return
 		}
-		if v.Type() == tlaErrorType {
-			b.WriteString("error(" + strconv.Quote(v.Interface().(error).Error()) + ")")
+		e := reflect.New(v.Elem().Type()).Elem() // addressable, to read unexported fields
+		e.Set(v.Elem())
+		t := e.Type()
+		if t.Kind() == reflect.Pointer {
+			switch t.Elem().PkgPath() {
+			case "errors", "fmt", "strconv": // made by errors.New and the like
+				b.WriteString("error(" + strconv.Quote(e.Interface().(error).Error()) + ")")
+				return
+			}
+			if e.IsNil() && t.Elem().Name() != "" {
+				b.WriteString("(*" + t.Elem().Name() + ")(nil)")
+				return
+			}
+		}
+		switch t {
+		case reflect.TypeOf(0), reflect.TypeOf(""), reflect.TypeOf(false), reflect.TypeOf(0.0):
+			tlaFmt(b, e)
 			return
 		}
-		tlaFmt(b, v.Elem())
+		switch k := t.Kind(); {
+		case k >= reflect.Bool && k <= reflect.Float64, k == reflect.String: // int64(3) is not 3
+			b.WriteString(t.Name() + "(")
+			tlaFmt(b, e)
+			b.WriteString(")")
+		default:
+			tlaFmt(b, e)
+		}
 	case reflect.Func:
 		if v.IsNil() {
 			b.WriteString("nil")
@@ -730,6 +753,9 @@ var tlaLiteralName = regexp.MustCompile("(^glob\\.)|(\\.func[0-9]+(\\.[0-9]+)*$)
 // literal (main.F.func1, main.glob..func1) is literal.
 func tlaFuncName(name string) string {
 	name = strings.TrimPrefix(name, "main.")
+	if strings.HasPrefix(name, "go:interface") {
+		return "interface" + strings.TrimSuffix(name[strings.LastIndex(name, "."):], "-fm")
+	}
 	if m, ok := strings.CutSuffix(name, "-fm"); ok {
 		return m
 	}

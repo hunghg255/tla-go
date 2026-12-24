@@ -371,6 +371,11 @@ func (e *encoder) value(v Value) {
 		e.byte('k')
 		e.bool(v.Ticker)
 		e.value(v.Ch)
+	case IfaceVal:
+		// a copy: no other name leads to what an interface holds
+		e.byte('I')
+		e.str(v.T.Key)
+		e.value(copyValue(v.Val))
 	case TimeVal:
 		e.byte('z')
 		e.int(v.T.Unix())
@@ -603,6 +608,8 @@ func (c *cloner) value(v Value) Value {
 		c.memo[v] = out
 		out.Wrap = c.value(v.Wrap)
 		return out
+	case IfaceVal:
+		return IfaceVal{T: v.T, Val: c.value(v.Val)}
 	case SyncPtr:
 		if v.Obj == nil {
 			return v
@@ -655,7 +662,7 @@ func (c *cloner) value(v Value) Value {
 		if done, ok := c.memo[v]; ok {
 			return done.(*FuncVal)
 		}
-		out := &FuncVal{Decl: v.Decl, Lit: v.Lit}
+		out := &FuncVal{Decl: v.Decl, Lit: v.Lit, Via: v.Via}
 		c.memo[v] = out
 		out.Recv = c.value(v.Recv)
 		out.Env = c.scope(v.Env)

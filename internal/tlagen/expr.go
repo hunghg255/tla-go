@@ -59,8 +59,12 @@ func (g *gen) expr(e ast.Expr, en *env) string {
 		return g.constant(tv, e)
 	}
 	if t := g.typeOf(e); t != nil {
-		if _, ok := t.Underlying().(*types.Signature); ok {
+		if isFunc(t) {
 			g.fail(e, "function values (a function used without calling it)")
+		}
+		if holds(t, types.IsInterface, map[types.Type]bool{}) {
+			// TLA+ has no types: 1 and int8(1) would be equal in an interface
+			g.fail(e, "interfaces, error included")
 		}
 	}
 	switch e := e.(type) {
@@ -472,27 +476,7 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, tenv *
 		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
 			g.fail(s, "the assignment %s", s.Tok)
 		}
-		var vals []string
-		if tup, ok := g.typeOf(s.Rhs[0]).(*types.Tuple); ok && len(s.Lhs) > 1 && len(s.Rhs) == 1 {
-			t := g.expr(s.Rhs[0], en)
-			for i := 0; i < tup.Len(); i++ {
-				vals = append(vals, fmt.Sprintf("(%s)[%d]", t, i+1))
-			}
-		} else if len(s.Lhs) == 2 && len(s.Rhs) == 1 {
-			ix, ok := ast.Unparen(s.Rhs[0]).(*ast.IndexExpr)
-			if !ok {
-				g.fail(s, "assigning several results")
-			}
-			if _, isMap := g.typeOf(ix.X).Underlying().(*types.Map); !isMap {
-				g.fail(s, "this assignment")
-			}
-			m, k := g.expr(ix.X, en), g.expr(ix.Index, en)
-			vals = []string{g.expr(ix, en), "(" + k + " \\in DOMAIN " + m + ")"}
-		} else {
-			for _, r := range s.Rhs {
-				vals = append(vals, g.expr(r, en))
-			}
-		}
+		vals := g.values(s, s.Rhs, len(s.Lhs), en)
 		for i, l := range s.Lhs {
 			if id, ok := l.(*ast.Ident); ok && id.Name == "_" {
 				continue
@@ -512,13 +496,14 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, tenv *
 		}
 		for _, spec := range gd.Specs {
 			vs := spec.(*ast.ValueSpec)
+			vals := g.values(s, vs.Values, len(vs.Names), en)
 			for i, n := range vs.Names {
 				if n.Name == "_" {
 					continue
 				}
 				v := ""
-				if i < len(vs.Values) {
-					v = g.expr(vs.Values[i], en)
+				if i < len(vals) {
+					v = vals[i]
 				} else {
 					v = g.zero(g.m.Info.Defs[n].Type(), n)
 				}
@@ -528,6 +513,28 @@ func (g *gen) assignments(s ast.Stmt, en *env, emit func(target ast.Expr, tenv *
 	default:
 		g.fail(s, "the statement %T", s)
 	}
+}
+
+// values translates the right side of an assignment to n variables.
+func (g *gen) values(s ast.Stmt, rhs []ast.Expr, n int, en *env) (vals []string) {
+	if n > 1 && len(rhs) == 1 {
+		if ix, ok := ast.Unparen(rhs[0]).(*ast.IndexExpr); ok { // v, ok = m[k]
+			return []string{g.expr(ix, en), "(" + g.expr(ix.Index, en) + " \\in DOMAIN " + g.expr(ix.X, en) + ")"}
+		}
+		tup, ok := g.typeOf(rhs[0]).(*types.Tuple)
+		if !ok {
+			g.fail(s, "assigning several results")
+		}
+		t := g.expr(rhs[0], en)
+		for i := 0; i < tup.Len(); i++ {
+			vals = append(vals, fmt.Sprintf("(%s)[%d]", t, i+1))
+		}
+		return vals
+	}
+	for _, r := range rhs {
+		vals = append(vals, g.expr(r, en))
+	}
+	return vals
 }
 
 // defineTarget marks a new local variable (:= or var).

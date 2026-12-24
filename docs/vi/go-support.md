@@ -16,13 +16,13 @@ không bao giờ đoán. `tla-go --explain` liệt kê những gì được ki�
 
 | Phần | Được hỗ trợ |
 | --- | --- |
-| Kiểu | `bool`, mọi kiểu số nguyên (tràn vòng như Go, cả không dấu), `float32`/`float64`, `string`, struct, mảng, slice, map, con trỏ tới struct, kiểu có tên và các hằng của nó, `error`, `sync.Mutex` |
-| Câu lệnh | `if` (có init), `for` (ba mệnh đề, một điều kiện, vô hạn), `range` trên int, slice, mảng, string và map, `switch` (có init, không tag, `fallthrough`), label với `break`/`continue`, `return` (cả kết quả có tên), `defer` (mọi lời gọi), `:=`, `=`, `op=`, `++`/`--`, gán nhiều biến |
+| Kiểu | `bool`, mọi kiểu số nguyên (tràn vòng như Go, cả không dấu), `float32`/`float64`, `string`, struct, mảng, slice, map, con trỏ tới struct, kiểu có tên và các hằng của nó, interface (`error`, `any`, của bạn, cả loại nhúng), `sync.Mutex` |
+| Câu lệnh | `if` (có init), `for` (ba mệnh đề, một điều kiện, vô hạn), `range` trên int, slice, mảng, string và map, `switch` (có init, không tag, `fallthrough`), type switch, type assertion (`x.(T)` và `v, ok := x.(T)`), label với `break`/`continue`, `return` (cả kết quả có tên), `defer` (mọi lời gọi), `:=`, `=`, `op=`, `++`/`--`, gán nhiều biến |
 | Hàm | hàm và method (value và pointer receiver) khai báo trong model, hàm phụ variadic, nhiều kết quả, `func init()`; giá trị hàm: function literal (closure), hàm đã khai báo và method value dùng như giá trị, biến, trường, phần tử slice và kết quả có kiểu hàm, gọi chúng, `defer func() {...}()` |
 | Builtin | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
-| `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.Unwrap`, `fmt.Errorf` (với `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (các verb `%v %s %w %q %d %x %X %o %b %c %U`) |
+| `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, kiểu lỗi của riêng bạn, `fmt.Errorf` (với `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (các verb `%v %s %w %q %d %x %X %o %b %c %U`) |
 | `slices`, `sort` | `slices.Contains`, `Index`, `Sort`, `Reverse`, `Max`, `Min`, `SortFunc`, `SortStableFunc`, `IndexFunc`, `ContainsFunc`; `sort.Ints`, `sort.Strings`, `sort.Slice`, `sort.SliceStable` |
 | `sync` | `Mutex`, `RWMutex` và `WaitGroup`: biến, trường, trường nhúng và con trỏ |
 | `tla` | `Yield`, `Assume`, `Old` |
@@ -37,16 +37,25 @@ Những điểm ngữ nghĩa cần biết:
 - **`fmt` in ra đúng như Go in**, kể cả method `String` và `Error`. Nó dừng với
   `unsupported` ở chỗ Go in một địa chỉ (con trỏ nằm trong struct), và ở `%T`,
   `%p` và `%#v`.
+- **Interface giữ kiểu của thứ nó chứa**, như trong Go. Lời gọi method chạy
+  method của kiểu được chứa. `UserID(1)` và `OrderID(1)` khác nhau trong một
+  `any`, kể cả khi làm key của map. Con trỏ nil nằm trong interface không phải
+  là interface nil: trace in nó là `(*T)(nil)`. Gọi method của một interface
+  nil, `x.(T)` sai kiểu, so sánh hai interface chứa slice và dùng interface như
+  vậy làm key của map đều là lỗi runtime. Trace ghi rõ kiểu ở chỗ chỉ nhìn giá
+  trị thì không biết: `int64(3)`, `UserID(1)`.
+- **Kiểu lỗi của riêng bạn** dùng được với `errors.Is` (method `Is` và `Unwrap`
+  của chúng được gọi) và `errors.As(err, &x)`. Method `As`, `Unwrap` trả về
+  nhiều lỗi và `errors.Join` chưa được hỗ trợ.
 - **Aliasing được giữ.** Hai tên của cùng một map hay một struct (qua con trỏ)
   thấy thay đổi của nhau, cả qua nhiều bước.
 - **Map được duyệt theo thứ tự key**, không ngẫu nhiên. Bug cần thứ tự map ngẫu
   nhiên của Go sẽ không được tìm ra; hãy sắp xếp key trong code nếu thứ tự quan
   trọng.
 - **Con trỏ và error làm key của map** được phân biệt theo danh tính, như trong
-  Go, dù đứng riêng hay nằm trong struct. Chúng không có thứ tự, nên `range` đi
-  theo nội dung chúng trỏ tới, rồi theo lúc được thêm vào. tla-go dừng với
-  `unsupported` ở key NaN, và ở key chứa channel, timer, khoá hoặc interface
-  ngoài `error`.
+  Go, dù đứng riêng, nằm trong struct hay trong interface. Chúng không có thứ tự,
+  nên `range` đi theo nội dung chúng trỏ tới, rồi theo lúc được thêm vào. tla-go
+  dừng với `unsupported` ở key NaN, và ở key chứa channel, timer hoặc khoá.
 - **Số nguyên tràn vòng** theo kích thước của kiểu, như trong Go. Chia số nguyên
   cho 0 là lỗi runtime.
 - **Closure bắt biến, không bắt giá trị**, như trong Go: closure và hàm tạo ra
@@ -83,8 +92,8 @@ trên cả hai, và mọi biến phải khớp sau mỗi bước
 Chưa hỗ trợ: `sync.Cond`, `context`, `time.AfterFunc`, lệnh nhận nằm trong biểu
 thức, hàm thư viện dùng như giá trị (`strings.Map(unicode.ToUpper, s)`), method
 expression (`T.M`), tham số action có kiểu hàm (không có tập mọi hàm để thử),
-interface ngoài `error` (cùng type switch và type assertion), generics (hàm
-generic bị bỏ qua), `goto`, gọi tới package ngoài danh sách trên (kể cả package
+tham số action có kiểu interface mà không có `//tla:values`, khoá dùng qua
+interface (`sync.Locker`), generics (hàm generic bị bỏ qua), `goto`, gọi tới package ngoài danh sách trên (kể cả package
 của bạn), phần còn lại của `time` ngoài đồng hồ và timer (bên dưới),
 `math/rand`.
 
@@ -112,6 +121,7 @@ Bộ dịch bao gồm những gì engine gốc làm được, trừ:
 - hàm variadic; giá trị lỗi và các hàm `strings`, `strconv`, `fmt`, `slices` và
   `sort`;
 - giá trị hàm (closure, hàm giữ trong biến hay trường);
+- interface, type switch và type assertion;
 - `func init()`;
 - đồng hồ logic và `time.Time` (duration là int nên dịch được);
 - tràn số nguyên (số nguyên TLA+ không tràn), và hằng vượt 32 bit (số nguyên của

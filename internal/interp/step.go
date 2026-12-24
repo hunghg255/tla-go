@@ -151,7 +151,7 @@ func (in *Interp) ArgCombos(a *model.Action) (out [][]Value, err error) {
 				if tv.Value == nil {
 					in.unsupported(a.Decl, "//tla:values %s: %s is not a constant", p.Name, src)
 				}
-				vals = append(vals, in.constValue(types.TypeAndValue{Type: p.Type, Value: tv.Value}))
+				vals = append(vals, in.constArg(tv, p.Type, a.Decl))
 			}
 		} else {
 			vals = in.Domain(p.Type, a.Decl)
@@ -159,6 +159,15 @@ func (in *Interp) ArgCombos(a *model.Action) (out [][]Value, err error) {
 		combos = product(combos, vals)
 	}
 	return combos, nil
+}
+
+// constArg is a constant as an argument of type t.
+func (in *Interp) constArg(tv types.TypeAndValue, t types.Type, at ast.Node) Value {
+	if !isInterface(t) {
+		return in.constValue(types.TypeAndValue{Type: t, Value: tv.Value})
+	}
+	tv.Type = types.Default(tv.Type)
+	return in.assignTo(in.constValue(tv), tv.Type, t, at)
 }
 
 // ConstArgs evaluates Go constant expressions as the arguments of a, for
@@ -176,7 +185,7 @@ func (in *Interp) ConstArgs(a *model.Action, srcs []string) (out []Value, err er
 		if tv.Value == nil {
 			return nil, fmt.Errorf("argument %d: %s is not a constant", i+1, srcs[i])
 		}
-		out = append(out, in.constValue(types.TypeAndValue{Type: p.Type, Value: tv.Value}))
+		out = append(out, in.constArg(tv, p.Type, a.Decl))
 	}
 	return out, nil
 }
@@ -215,7 +224,7 @@ func (in *Interp) InitStates() (out []*State, err error) {
 			if !ok {
 				continue
 			}
-			s.Globals[idx] = in.typed(copyValue(in.eval(init.Rhs, nil)), init.Lhs[0].Type(), init.Rhs)
+			s.Globals[idx] = in.evalTo(init.Rhs, nil, init.Lhs[0].Type())
 		}
 		for _, decl := range in.m.Inits {
 			in.callUser(decl, decl, nil, nil)

@@ -68,6 +68,60 @@ func (k K) Key() string       { return k.Y + strconv.Itoa(k.X) }
 func (k *K) Bump(by int)      { k.X += by; k.Y += "k"; k.Y = clip(k.Y) }
 func (n *Node) Push(v int) *Node { return &Node{V: v, Next: n, K: K{X: v}} }
 
+// what the interfaces hold
+type (
+	Summer interface{ Sum(n int) int }
+	Adder  interface {
+		Summer
+		Add(n int) int
+	}
+	Keyer interface{ Key() string }
+	Box   struct {
+		Summer
+		Tag any
+	}
+	ErrK struct{ K }
+	ErrP struct {
+		N   int
+		Err error
+	}
+)
+
+func (e ErrK) Error() string  { return "errk " + e.Key() }
+func (e *ErrP) Error() string { return "errp " + strconv.Itoa(e.N) }
+func (e *ErrP) Unwrap() error { return e.Err }
+func (l Level) Sum(n int) int { return int(l) + n }
+
+func kind(x any) string {
+	switch v := x.(type) {
+	case nil:
+		return "nil"
+	case int, int8:
+		return fmt.Sprint("int ", v)
+	case Adder:
+		if s, ok := v.(*S); ok && s == nil {
+			return "nil S"
+		}
+		return "adder " + strconv.Itoa(v.Sum(1)+v.Add(1))
+	case Summer:
+		if b, ok := v.(Box); ok && b.Summer == nil {
+			return "empty box"
+		}
+		return "summer"
+	case error:
+		return "error " + v.Error()
+	case Keyer:
+		return "keyer"
+	case []int:
+		return "ints " + strconv.Itoa(len(v))
+	case string:
+		return v
+	case map[string]int, map[any]int, func(int) int:
+		return "ref"
+	}
+	return "other"
+}
+
 var errBase = errors.New("base")
 
 var (
@@ -104,6 +158,12 @@ var (
 	gfn    func(int) int
 	gerr   error
 	gmat           = [2][2]int{{1, 2}, {3, 4}}
+	ga     any
+	gsu    Summer         = gst
+	gke    Keyer          = gn
+	gas                   = []any{1, "x", gp, nil, Mid}
+	gma                   = map[any]int{1: 1, int8(1): 2, "x": 3, Mid: 4, gp: 5}
+	gbx                   = Box{gp, 1}
 	log    []string
 )
 
@@ -169,7 +229,8 @@ var fuzzGlobals = []fvar{
 	{name: "gm", typ: "map[string]int"}, {name: "gmn", typ: "map[string]int"}, {name: "gms", typ: "map[K]S"},
 	{name: "gml", typ: "map[int][]int"}, {name: "gmp", typ: "map[*S]int"}, {name: "gmr", typ: "map[Ref]int"}, {name: "gme", typ: "map[error]int"}, {name: "gss", typ: "[]S"}, {name: "gstr", typ: "[]string"},
 	{name: "gn", typ: "*Node"}, {name: "gk", typ: "K"}, {name: "gfn", typ: "func(int) int"}, {name: "gerr", typ: "error"},
-	{name: "gmat", typ: "[2][2]int"},
+	{name: "gmat", typ: "[2][2]int"}, {name: "ga", typ: "any"}, {name: "ga", typ: "any"}, {name: "gsu", typ: "Summer"}, {name: "gke", typ: "Keyer"},
+	{name: "gas", typ: "[]any"}, {name: "gma", typ: "map[any]int"}, {name: "gbx", typ: "Box"},
 }
 
 var intTypes = []string{"int", "int", "int", "int", "int8", "uint8", "int32", "uint32", "int64", "uint64", "Level"}
@@ -212,7 +273,36 @@ func (g *fuzzer) variable(t string, assign bool) string {
 func (g *fuzzer) anyType() string {
 	return g.pick("int", "int", "int", "int8", "uint8", "int32", "uint32", "int64", "uint64", "float64", "float32", "string", "string",
 		"bool", "Level", "S", "*S", "[]int", "[]int", "[3]int", "map[string]int", "map[K]S", "map[int][]int", "[]S",
-		"map[*S]int", "map[Ref]int", "map[error]int", "[]string", "*Node", "K", "func(int) int", "error", "[2][2]int")
+		"map[*S]int", "map[Ref]int", "map[error]int", "[]string", "*Node", "K", "func(int) int", "error", "[2][2]int",
+		"any", "any", "Summer", "Keyer", "[]any", "map[any]int", "Box")
+}
+
+// ifaces are the interfaces, with types that can go into them.
+var ifaces = map[string][]string{
+	"any": {"int", "int", "int8", "string", "bool", "Level", "S", "*S", "*Node", "K", "[]int", "[3]int", "error", "func(int) int",
+		"map[string]int", "Summer", "Keyer", "Box", "float64", "[]any"},
+	"Summer": {"S", "*S", "Level", "Box", "Adder"},
+	"Keyer":  {"K", "*K", "*Node"},
+}
+
+// concrete is a value that goes into an interface of type t.
+func (g *fuzzer) concrete(t string, d int) string {
+	from := g.pick(ifaces[t]...)
+	switch x := g.expr(from, d-1); {
+	case x == "nil", from == "func(int) int", from == "*K":
+		return g.f("(%s)(%s)", from, x)
+	default:
+		return x
+	}
+}
+
+// anyKey is a key of a map[any]int. Now and then it has no hash. It has no
+// float: a NaN key is not supported.
+func (g *fuzzer) anyKey(d int) string {
+	if g.one(40) {
+		return g.expr("[]int", d-1)
+	}
+	return g.expr(g.pick("int", "int", "int8", "string", "Level", "*S", "K", "bool", "[3]int"), d-1)
 }
 
 // index is a small index, now and then one that is out of range.
@@ -282,6 +372,24 @@ func (g *fuzzer) expr(t string, d int) string {
 		return g.pick("&gst", "&gst", "gp", g.f("&S{A: %s}", g.expr("int", d-1)), "new(S)", g.f("&gss[%d]", g.r.Intn(2)))
 	case "K":
 		return g.pick(g.f("K{%s, %s}", g.expr("int", d-1), g.expr("string", d-1)), g.f("K{Y: %s}", g.expr("string", d-1)), "gk", "gn.K")
+	case "any", "Summer", "Keyer":
+		if g.one(12) {
+			return g.f("%s(nil)", t)
+		}
+		if t == "any" && g.one(4) {
+			return g.f("gas[%s]", g.index(3, d))
+		}
+		return g.f("%s(%s)", t, g.concrete(t, d))
+	case "Adder":
+		return g.f("Adder(%s)", g.expr("*S", d-1))
+	case "*K":
+		return g.pick("&gk", "&gn.K")
+	case "Box":
+		return g.pick("gbx", g.f("Box{%s, %s}", g.concrete("Summer", d), g.concrete("any", d)))
+	case "[]any":
+		return g.pick("gas", g.f("[]any{%s, %s}", g.concrete("any", d), g.concrete("any", d)), "append([]any(nil), gas...)")
+	case "map[any]int":
+		return g.pick("gma", g.f("map[any]int{%s: %s}", g.anyKey(d), g.expr("int", d-1)))
 	case "*Node":
 		return g.pick("gn", "gn.Next", "gn", g.f("&Node{V: %s, Next: gn}", g.expr("int", d-1)), g.f("gn.Push(%s)", g.expr("int", d-1)))
 	case "[]int":
@@ -319,7 +427,7 @@ func (g *fuzzer) expr(t string, d int) string {
 		}
 		return g.pick("fx", "gst.Sum", "gp.Sum", g.f("func(x int) int { return x %s %s }", g.pick("+", "*", "-", "^"), g.expr("int", 0)))
 	case "error":
-		return g.pick("nil", "errBase", g.f("errors.New(%s)", g.expr("string", d-1)), `fmt.Errorf("w: %w", errBase)`,
+		return g.pick("nil", "errBase", g.f("errors.New(%s)", g.expr("string", d-1)), g.f("ErrK{%s}", g.expr("K", d-1)), g.f("&ErrP{%s, gerr}", g.expr("int", d-1)), `fmt.Errorf("w: %w", errBase)`,
 			g.f(`fmt.Errorf("%%d %%w", %s, gerr)`, g.expr("int", d-1)))
 	}
 	panic("no expression of type " + t)
@@ -340,7 +448,7 @@ func (g *fuzzer) intExpr(t string, d int) string {
 	sub := func() string { return paren(g.expr(t, d-1)) }
 	if t == "int" && !g.one(3) {
 		n := func() string { return g.expr("int", d-1) }
-		switch g.r.Intn(20) {
+		switch g.r.Intn(24) {
 		case 0:
 			return g.f("len(%s)", g.expr(g.pick("string", "[]int", "map[string]int", "[]S", "[3]int", "[]string", "map[int][]int"), d-1))
 		case 1:
@@ -382,6 +490,17 @@ func (g *fuzzer) intExpr(t string, d int) string {
 			return g.f("%s[%s]", g.variable(t, false), g.pointerKey(t))
 		case 19:
 			return g.f("len(%s)", g.variable(g.pointerMap(), false))
+		case 20:
+			return g.f("%s.Sum(%s)", g.variable(g.pick("Summer", "Summer", "Box"), false), n())
+		case 21:
+			return g.f("%s[%s]", g.variable("map[any]int", false), g.pick(g.anyKey(d), g.expr("any", d-1)))
+		case 22:
+			return g.f("slices.Index(%s, %s)", g.variable("[]any", false), g.expr("any", d-1))
+		case 23:
+			if g.one(4) {
+				return g.f("%s.(int)", paren(g.expr("any", d-1)))
+			}
+			return "len(kind(ga))"
 		}
 	}
 	switch g.r.Intn(9) {
@@ -408,7 +527,11 @@ func (g *fuzzer) stringExpr(d int) string {
 		return g.pick(`""`, `"a"`, `"b,a"`, `"xé 日"`, "`r\\n`", `" t\t"`, `"A\"q"`)
 	}
 	s := func() string { return g.expr("string", d-1) }
-	switch g.r.Intn(16) {
+	switch g.r.Intn(18) {
+	case 16:
+		return g.f("%s.Key()", g.variable("Keyer", false))
+	case 17:
+		return g.f("kind(%s)", g.concrete("any", d))
 	case 0, 1:
 		return g.f("(%s + %s)", s(), s())
 	case 2:
@@ -439,12 +562,19 @@ func (g *fuzzer) stringExpr(d int) string {
 
 func (g *fuzzer) format(d int) string {
 	t := g.anyType()
-	for t == "func(int) int" || t == "*S" || t == "*Node" || t == "map[*S]int" || t == "map[Ref]int" || t == "map[error]int" { // these print as addresses
+	for t == "func(int) int" || t == "*S" || t == "*Node" || t == "map[*S]int" || t == "map[Ref]int" || t == "map[error]int" ||
+		t == "Keyer" || t == "Summer" || t == "any" || t == "[]any" || t == "map[any]int" || t == "Box" { // these can print as addresses
 		t = g.anyType()
 	}
 	x := g.expr(t, d-1)
 	if x == "nil" {
 		x = "gerr"
+	}
+	if g.one(6) {
+		return g.f("fmt.Sprint([]any{%s, %s, nil, any(%[1]s)}...)", x, g.expr("int", d-1))
+	}
+	if g.one(6) {
+		return g.f(`fmt.Sprintf("%%v %%v", []any{%s, struct{ X any }{%s}}, any(%s))`, x, g.expr("Level", d-1), x)
 	}
 	switch {
 	case g.one(4):
@@ -465,7 +595,15 @@ func (g *fuzzer) boolExpr(d int) string {
 	if d <= 0 {
 		return g.pick("true", "false", "gi > gj", "gb")
 	}
-	switch g.r.Intn(12) {
+	switch g.r.Intn(15) {
+	case 12:
+		t := g.pick("any", "any", "Summer", "Keyer", "Box")
+		return g.f("(%s %s %s)", g.variable(t, false), g.pick("==", "!="), paren(g.expr(t, d-1)))
+	case 13:
+		t := g.pick("int", "Level", "*S", "string", "K", "Summer")
+		return g.f("(%s == %s)", g.variable("any", false), paren(g.expr(t, d-1)))
+	case 14:
+		return g.f("(%s == nil)", g.variable(g.pick("any", "Summer", "Keyer"), false))
 	case 0:
 		return g.f("(%s && %s)", g.expr("bool", d-1), g.expr("bool", d-1))
 	case 1:
@@ -534,6 +672,9 @@ func (g *fuzzer) place(t string) string {
 }
 
 func (g *fuzzer) value(t string) string {
+	if ifaces[t] != nil && !g.one(4) {
+		return g.concrete(t, 1+g.r.Intn(3))
+	}
 	x := g.expr(t, 1+g.r.Intn(3))
 	if t == "string" {
 		return "clip(" + x + ")"
@@ -562,7 +703,7 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		g.compound(b)
 		return
 	}
-	switch g.r.Intn(30) {
+	switch g.r.Intn(35) {
 	case 27, 28:
 		t := g.pointerMap()
 		m := g.variable(t, false)
@@ -575,6 +716,29 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		} else {
 			w("for %s, %s := range %s { gi ^= %s; %s[%s]++ }", k, v, m, v, m, k)
 		}
+	case 30:
+		m := g.variable("map[any]int", false)
+		w("if len(%s) < 8 { %s[%s] %s %s }", m, m, g.anyKey(2), g.pick("=", "+="), g.expr("int", 2))
+	case 31:
+		m := g.variable("map[any]int", false)
+		if g.one(2) {
+			w("delete(%s, %s)", m, g.anyKey(2))
+		} else {
+			w("for _, v := range %s { gi ^= v }", m)
+		}
+	case 32:
+		v, ok := g.fresh(), g.fresh()
+		t := g.pick("int", "string", "*S", "S", "Level", "Summer", "Keyer", "error", "[]int")
+		w("%s, %s := %s.(%s)", v, ok, g.variable("any", false), t)
+		g.define(b, v, t, false)
+		g.define(b, ok, "bool", false)
+	case 33:
+		v := g.fresh()
+		w("var %s %s", v, g.pick("*ErrP", "ErrK", "Keyer"))
+		w("if errors.As(%s, &%s) { show(fmt.Sprint(%[2]s != nil)) }", g.expr("error", 2), v)
+	case 34:
+		x := g.variable("[]any", false)
+		w("if len(%s) < 9 { gas = append(%s, %s, %s) }", x, x, g.concrete("any", 2), g.pick("ga", "gsu", "nil"))
 	case 0, 1, 2: // a new variable
 		t, name := g.anyType(), g.fresh()
 		switch g.r.Intn(3) {
@@ -587,7 +751,7 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 				w("var %s %s = nil", name, t)
 			} else {
 				w("%s := %s", name, x)
-				if t == "error" || t == "map[string]int" { // the type may be another
+				if t == "error" || t == "map[string]int" || ifaces[t] != nil { // the type may be another
 					w("_ = %s", name)
 					return
 				}
@@ -715,7 +879,7 @@ func (g *fuzzer) compound(b *strings.Builder) {
 		return label
 	}
 	unloop := func() { g.loops = g.loops[:len(g.loops)-1] }
-	switch g.r.Intn(11) {
+	switch g.r.Intn(13) {
 	case 0, 1:
 		w("if %s {", g.expr("bool", 3))
 		g.block(b, n())
@@ -788,6 +952,32 @@ func (g *fuzzer) compound(b *strings.Builder) {
 			w("case %s:", g.expr("bool", 2))
 			g.block(b, n())
 		}
+		w("}")
+	case 11, 12:
+		v := g.fresh()
+		w("switch %s := %s.(type) {", v, paren(g.expr("any", 2)))
+		seen := map[string]bool{}
+		for i := 0; i < 2+g.r.Intn(3); i++ {
+			t := g.pick("int", "string", "*S", "S", "Level", "K", "Summer", "Keyer", "error", "[]int", "*Node", "nil", "int8, bool")
+			if seen[t] {
+				continue
+			}
+			seen[t] = true
+			w("case %s:", t)
+			mark := len(g.vars)
+			if t == "nil" || t == "int8, bool" {
+				g.define(b, v, "any", false)
+			} else {
+				g.define(b, v, t, false)
+			}
+			g.block(b, n())
+			if g.one(5) {
+				w("if %s { break }", g.expr("bool", 1))
+			}
+			g.vars = g.vars[:mark]
+		}
+		w("default:")
+		w("_ = %s", v)
 		w("}")
 	case 10:
 		w("{")

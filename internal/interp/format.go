@@ -20,25 +20,13 @@ import (
 // struct. So the arguments of a fmt call are turned into real Go values,
 // and fmt itself prints them.
 
-// argTypes returns the types of a call's evaluated arguments.
-func (in *Interp) argTypes(call *ast.CallExpr, n int) []types.Type {
-	if call.Ellipsis.IsValid() {
-		in.unsupported(call, "passing a slice as fmt's arguments")
+// fmtArgs returns the operands of a fmt call, which follow its first n
+// arguments. Each is an interface, so it brings its type.
+func fmtArgs(call *ast.CallExpr, args []Value, n int) []Value {
+	if call.Ellipsis.IsValid() { // Sprintf(format, args...)
+		return args[n].(SliceVal).elems()
 	}
-	var out []types.Type
-	for _, a := range call.Args {
-		if tup, ok := in.typeOf(a).(*types.Tuple); ok {
-			for i := 0; i < tup.Len(); i++ {
-				out = append(out, tup.At(i).Type())
-			}
-			continue
-		}
-		out = append(out, in.typeOf(a))
-	}
-	if len(out) != n {
-		in.unsupported(call, "the arguments of this fmt call")
-	}
-	return out
+	return args[n:]
 }
 
 // goValues turns arguments into the values fmt gets.
@@ -49,7 +37,7 @@ type goValues struct {
 	named  bool // a type whose name fmt may print has lost it
 }
 
-func (in *Interp) sprintf(call *ast.CallExpr, format string, args []Value, ts []types.Type) string {
+func (in *Interp) sprintf(call *ast.CallExpr, format string, args []Value) string {
 	g := &goValues{in: in, at: call}
 	eachVerb(format, func(flags string, verb byte, _ int) {
 		if verb == 'T' || verb == 'p' || verb == 'v' && strings.Contains(flags, "#") {
@@ -58,25 +46,26 @@ func (in *Interp) sprintf(call *ast.CallExpr, format string, args []Value, ts []
 	})
 	vals := make([]any, len(args))
 	for i := range args {
-		vals[i] = g.arg(args[i], ts[i])
+		vals[i] = g.arg(args[i])
 	}
 	out := fmt.Sprintf(format, vals...)
 	g.check(out)
 	return out
 }
 
-func (in *Interp) sprint(call *ast.CallExpr, args []Value, ts []types.Type, line bool) string {
+func (in *Interp) sprint(call *ast.CallExpr, args []Value, line bool) string {
 	g := &goValues{in: in, at: call}
 	var b strings.Builder
 	wasString := true
 	for i := range args {
 		// Sprint puts a space between two operands when neither is a string
-		isString := basicInfo(ts[i])&types.IsString != 0
+		x, _ := args[i].(IfaceVal)
+		isString := x.T != nil && basicInfo(x.T.Type)&types.IsString != 0
 		if i > 0 && (line || !isString && !wasString) {
 			b.WriteString(" ")
 		}
 		wasString = isString
-		b.WriteString(fmt.Sprint(g.arg(args[i], ts[i])))
+		b.WriteString(fmt.Sprint(g.arg(args[i])))
 	}
 	if line {
 		b.WriteString("\n")
@@ -97,8 +86,9 @@ func (g *goValues) check(out string) {
 	}
 }
 
-// badVerb is how fmt complains about an argument, naming its type.
-var badVerb = regexp.MustCompile(`%!([^(]?\([^M])`)
+// badVerb is how fmt complains about an argument, naming its type. (A
+// missing argument and a nil have none.)
+var badVerb = regexp.MustCompile(`%!([^(]?\([^M<])`)
 
 // eachVerb calls f with every verb of a format, but %%, and the number of
 // the argument it takes (-1 when the format picks its arguments itself).
@@ -131,7 +121,7 @@ func eachVerb(format string, f func(flags string, verb byte, arg int)) {
 }
 
 // errorf is fmt.Errorf.
-func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value, ts []types.Type) Value {
+func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value) Value {
 	e := &ErrorObj{}
 	plain := []byte(format)
 	pos := 0
@@ -146,7 +136,7 @@ func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value, ts []t
 		if arg >= len(args) {
 			return
 		}
-		if w, ok := args[arg].(*ErrorObj); ok && w != nil {
+		if w := args[arg]; in.holds(w, errorType) {
 			if e.Wrap != nil {
 				in.unsupported(call, "fmt.Errorf with several %%w")
 			}
@@ -154,18 +144,20 @@ func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value, ts []t
 			plain[pos] = 'v' // what Errorf prints for an error
 		}
 	})
-	e.Msg = in.sprintf(call, string(plain), args, ts)
+	e.Msg = in.sprintf(call, string(plain), args)
 	return e
 }
 
 // arg is one operand of fmt.
-func (g *goValues) arg(v Value, t types.Type) any {
-	if isNilValue(v) && (types.IsInterface(t) || t == types.Typ[types.UntypedNil]) {
-		return nil
-	}
-	if e, ok := v.(*ErrorObj); ok {
+func (g *goValues) arg(x Value) any {
+	if e, ok := x.(*ErrorObj); ok {
 		return errors.New(e.Msg)
 	}
+	i, ok := x.(IfaceVal)
+	if !ok {
+		return nil
+	}
+	v, t := i.Val, i.T.Type
 	// A pointer to a struct prints as &{...}, but only here, at the top.
 	if p, ok := v.(PtrVal); ok && p.Target != nil && fmtMethodOf(t) == nil {
 		s := reflect.New(g.typ(p.Target.Type, true))
@@ -209,10 +201,10 @@ type withMethod struct {
 }
 
 type methodCall struct {
-	g   *goValues
-	m   *types.Func
-	v   Value
-	raw any
+	g *goValues
+	m *types.Func
+	v Value
+	t types.Type
 }
 
 func (w withMethod) Format(s fmt.State, verb rune) {
@@ -220,16 +212,21 @@ func (w withMethod) Format(s fmt.State, verb rune) {
 		return
 	}
 	spec := fmt.FormatString(s, verb)
-	if !strings.ContainsRune("vsxXq", verb) {
-		fmt.Fprintf(s, spec, w.f.raw)
-		return
-	}
 	defer func() {
 		if r := recover(); r != nil {
 			w.f.g.failed = r
 		}
 	}()
 	g := w.f.g
+	if !strings.ContainsRune("vsxXq", verb) {
+		if _, ok := w.f.v.(PtrVal); ok {
+			g.in.unsupported(g.at, "a pointer with the format verb %%%c", verb)
+		}
+		raw := reflect.New(g.typ(w.f.t, false)).Elem()
+		g.fill(raw, w.f.v, w.f.t, false)
+		fmt.Fprintf(s, spec, raw.Interface())
+		return
+	}
 	decl := g.in.m.Funcs[w.f.m]
 	if decl == nil {
 		g.in.unsupported(g.at, "the method %s of a value printed by fmt", w.f.m.Name())
@@ -238,7 +235,7 @@ func (w withMethod) Format(s fmt.State, verb rune) {
 }
 
 var (
-	reflectError  = reflect.TypeOf((*error)(nil)).Elem()
+	reflectAny    = reflect.TypeOf((*any)(nil)).Elem()
 	reflectMethod = reflect.TypeOf(withMethod{})
 )
 
@@ -299,7 +296,7 @@ func (g *goValues) typ(t types.Type, methods bool) reflect.Type {
 	case *types.Chan:
 		return reflect.TypeOf((chan int)(nil))
 	case *types.Interface:
-		return reflectError
+		return reflectAny
 	}
 	g.in.unsupported(g.at, "printing a %s with fmt", t)
 	return nil
@@ -307,7 +304,7 @@ func (g *goValues) typ(t types.Type, methods bool) reflect.Type {
 
 func (g *goValues) fill(out reflect.Value, v Value, t types.Type, methods bool) {
 	if out.Type() == reflectMethod {
-		w := withMethod{f: &methodCall{g: g, m: fmtMethodOf(t), v: v}}
+		w := withMethod{f: &methodCall{g: g, m: fmtMethodOf(t), v: v, t: t}}
 		switch v := v.(type) {
 		case int64:
 			w.I = v
@@ -318,11 +315,6 @@ func (g *goValues) fill(out reflect.Value, v Value, t types.Type, methods bool) 
 		}
 		if p, ok := v.(PtrVal); ok && p.Target == nil {
 			g.in.unsupported(g.at, "printing a nil pointer that has a String or Error method")
-		}
-		if _, ok := v.(PtrVal); !ok {
-			raw := reflect.New(g.typ(t, false)).Elem()
-			g.fill(raw, v, t, false)
-			w.f.raw = raw.Interface()
 		}
 		out.Set(reflect.ValueOf(w))
 		return
@@ -397,6 +389,10 @@ func (g *goValues) fill(out reflect.Value, v Value, t types.Type, methods bool) 
 			g.in.unsupported(g.at, "printing an error in an unexported field: fmt prints its address")
 		}
 		out.Set(reflect.ValueOf(errors.New(v.Msg)))
+	case IfaceVal:
+		x := reflect.New(g.typ(v.T.Type, methods)).Elem()
+		g.fill(x, v.Val, v.T.Type, methods)
+		out.Set(x)
 	default:
 		if !isNilValue(v) {
 			g.in.unsupported(g.at, "printing %s here: fmt prints an address", Format(v))

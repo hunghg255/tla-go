@@ -16,6 +16,7 @@ import (
 //	int64, float64, bool, string   numbers, booleans and strings
 //	uint64                         an unsigned integer too large for int64
 //	Nil                            nil of an interface or error
+//	IfaceVal                       an interface that holds a value
 //	SliceVal                       a slice header over an *ArrayObj
 //	*ArrayVal                      a Go array (a value type)
 //	*MapObj                        a map (nil map is a nil *MapObj)
@@ -85,10 +86,14 @@ type FuncVal struct {
 	Recv Value // the bound receiver of a method value
 	Lit  *ast.FuncLit
 	Env  *Scope // a literal's captured variables, shared with where they live
+	Via  string // I.M, for a method value of an interface I
 }
 
 // Name is how a trace shows the function: F, T.M, (*T).M, or literal.
 func (f *FuncVal) Name() string {
+	if f.Via != "" {
+		return f.Via
+	}
 	if f.Decl == nil {
 		return "literal"
 	}
@@ -171,10 +176,10 @@ func (m *MapObj) SortedEntries() []*MapEntry {
 }
 
 // holdsPointer reports whether a map key is, or has inside it, a pointer or
-// an error, nil ones included: keys that Go tells apart by address.
+// an interface, nil ones included: keys Go gives no order.
 func holdsPointer(v Value) bool {
 	switch v := v.(type) {
-	case PtrVal, *ErrorObj, Nil:
+	case PtrVal, *ErrorObj, Nil, IfaceVal:
 		return true
 	case *StructVal:
 		for _, f := range v.Fields {
@@ -197,6 +202,8 @@ func holdsNaN(v Value) bool {
 	switch v := v.(type) {
 	case float64:
 		return math.IsNaN(v)
+	case IfaceVal:
+		return holdsNaN(v.Val)
 	case *StructVal:
 		for _, f := range v.Fields {
 			if holdsNaN(f) {
@@ -273,6 +280,9 @@ func writeKey(b *strings.Builder, v Value) {
 		fmt.Fprintf(b, "p%p", v.Target)
 	case TimeVal:
 		writeTimeKey(b, v.T)
+	case IfaceVal:
+		b.WriteString("I" + strconv.Quote(v.T.Key))
+		writeKey(b, v.Val)
 	case *ErrorObj:
 		fmt.Fprintf(b, "e%p", v)
 	default:
@@ -386,10 +396,8 @@ func pickValue(name string, a, b Value) Value {
 	return a
 }
 
-// equalValues is Go's == on two values of one state and one type.
-func equalValues(a, b Value) bool { return identity(nil).equal(a, b) }
-
-// equal is Go's == on two values of one type.
+// equal is Go's == on two values of one type. It panics with an uncomparable
+// where Go does.
 func (id identity) equal(a, b Value) bool {
 	switch av := a.(type) {
 	case *StructVal:
@@ -425,6 +433,15 @@ func (id identity) equal(a, b Value) bool {
 		return isNilValue(b) && av.Target == nil
 	case Nil:
 		return isNilValue(b)
+	case IfaceVal:
+		bv, ok := b.(IfaceVal)
+		if !ok || av.T.Key != bv.T.Key {
+			return false
+		}
+		if !types.Comparable(av.T.Type) || holdsSync(av.T.Type) {
+			panic(uncomparable{av.T.Type})
+		}
+		return id.equal(av.Val, bv.Val)
 	case *ErrorObj:
 		bv, ok := b.(*ErrorObj)
 		return ok && id.same(av, bv)
@@ -647,6 +664,8 @@ func (p *printer) format(v Value) {
 		} else {
 			b.WriteString("unlocked")
 		}
+	case IfaceVal:
+		p.iface(v)
 	case *FuncVal:
 		b.WriteString("func ")
 		b.WriteString(v.Name())
@@ -677,6 +696,33 @@ func (p *printer) format(v Value) {
 	default:
 		fmt.Fprintf(b, "%v", v)
 	}
+}
+
+// iface prints what an interface holds. It names the type where the value
+// alone does not show it: int64(3) is not 3, and a nil pointer in an
+// interface is not nil.
+func (p *printer) iface(v IfaceVal) {
+	if ptr, ok := v.T.Type.Underlying().(*types.Pointer); ok && isNilValue(v.Val) {
+		if named, ok := types.Unalias(ptr.Elem()).(*types.Named); ok {
+			p.b.WriteString("(*" + named.Obj().Name() + ")(nil)")
+			return
+		}
+	}
+	name := ""
+	if basic, ok := v.T.Type.Underlying().(*types.Basic); ok {
+		if named, ok := types.Unalias(v.T.Type).(*types.Named); ok {
+			name = named.Obj().Name()
+		} else if k := basic.Kind(); k != types.Int && k != types.String && k != types.Bool && k != types.Float64 {
+			name = types.Typ[k].Name()
+		}
+	}
+	if name == "" {
+		p.format(v.Val)
+		return
+	}
+	p.b.WriteString(name + "(")
+	p.format(v.Val)
+	p.b.WriteString(")")
 }
 
 func errorMessage(e *ErrorObj) string { return e.Msg }

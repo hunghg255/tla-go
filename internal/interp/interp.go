@@ -38,6 +38,7 @@ type Interp struct {
 	same     identity // which objects of old are which of globals, in a rule about a step
 	steps    int
 	free     map[*ast.FuncLit][]string // freeVars, worked out once per literal
+	dyn      map[types.Type]*DynType   // the types interfaces hold
 	clock    int                       // the clock of the state being run
 	oldClock int                       // and of the state before the step, for tla.Old
 
@@ -76,7 +77,7 @@ func New(m *model.Model, opts Options) *Interp {
 	case opts.MaxClockSteps < 0:
 		opts.MaxClockSteps = 0
 	}
-	return &Interp{m: m, opts: opts, free: map[*ast.FuncLit][]string{}}
+	return &Interp{m: m, opts: opts, free: map[*ast.FuncLit][]string{}, dyn: map[types.Type]*DynType{}}
 }
 
 // Model returns the model the interpreter runs.
@@ -96,6 +97,9 @@ type Refusal struct {
 	Pos, Msg  string
 	Value     Value // what was passed to panic; nil for tla.Assume
 	Goroutine bool  // the panic is in a goroutine: it crashes the program, as in Go
+
+	call    *ast.CallExpr // the call of panic
+	globals []Value       // the variables when it panicked, whose objects Value may be
 }
 
 func (e *Refusal) Error() string { return e.Pos + ": panic: " + e.Msg }
@@ -140,20 +144,6 @@ func (in *Interp) tick(n ast.Node) {
 
 // ---- types ----
 
-// typed gives an untyped nil the type it is stored as: a nil slice, map,
-// pointer or function is that type's zero value, so it behaves, prints and
-// counts as one state the same way however it was made.
-func (in *Interp) typed(v Value, t types.Type, at ast.Node) Value {
-	if _, ok := v.(Nil); !ok || t == nil {
-		return v
-	}
-	switch t.Underlying().(type) {
-	case *types.Slice, *types.Map, *types.Pointer, *types.Chan:
-		return in.Zero(t, at)
-	}
-	return v
-}
-
 func (in *Interp) typeOf(e ast.Expr) types.Type {
 	if tv, ok := in.m.Info.Types[e]; ok {
 		return tv.Type
@@ -185,6 +175,9 @@ func (in *Interp) Zero(t types.Type, at ast.Node) Value {
 	}
 	if isTimerPtr(t) {
 		return TimerVal{}
+	}
+	if _, ok := types.Unalias(t).(*types.TypeParam); ok {
+		in.unsupported(at, "the zero value of the type parameter %s", t)
 	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
@@ -387,7 +380,7 @@ func (in *Interp) evalMulti(e ast.Expr, sc *Scope) Value {
 		}
 		return p.Target
 	case *ast.TypeAssertExpr:
-		in.unsupported(e, "type assertions")
+		return in.typeAssert(e, sc, false)
 	}
 	in.unsupported(e, "the expression %T", e)
 	return nil
@@ -493,15 +486,21 @@ func (in *Interp) binary(e *ast.BinaryExpr, sc *Scope) Value {
 	x := in.eval(e.X, sc)
 	y := in.eval(e.Y, sc)
 	xt, yt := in.typeOf(e.X), in.typeOf(e.Y)
-	if (e.Op == token.EQL || e.Op == token.NEQ) && (holdsInterface(xt) || holdsInterface(yt)) {
-		// tla-go does not keep the type of the value an interface holds
-		_, xNil := x.(Nil)
-		_, yNil := y.(Nil)
-		if !xNil && !yNil || isNilValue(x) != xNil || isNilValue(y) != yNil {
-			in.unsupported(e, "comparing interface values other than errors")
-		}
+	if e.Op == token.EQL || e.Op == token.NEQ {
+		return in.compare(e, e.Op, x, y, xt, yt)
 	}
 	return in.binop(e, e.Op, x, y, xt, in.typeOf(e))
+}
+
+// compare is x == y or x != y. Where one side is an interface, the other
+// becomes one first.
+func (in *Interp) compare(at ast.Node, op token.Token, x, y Value, xt, yt types.Type) Value {
+	if isInterface(xt) {
+		y = in.assignTo(y, yt, xt, at)
+	} else if isInterface(yt) {
+		x = in.assignTo(x, xt, yt, at)
+	}
+	return in.binop(at, op, x, y, xt, nil)
 }
 
 // binop applies op to two values; xt is the operands' type and rt the result's.
@@ -511,9 +510,9 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 	}
 	switch op {
 	case token.EQL:
-		return in.same.equal(x, y)
+		return in.equal(at, x, y)
 	case token.NEQ:
-		return !in.same.equal(x, y)
+		return !in.equal(at, x, y)
 	}
 	if _, big := y.(uint64); big && (op == token.SHL || op == token.SHR) {
 		y = int64(math.MaxInt64) // a shift count that shifts everything out
@@ -653,7 +652,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		if lit, ok := x.(*ast.CompositeLit); ok && lit.Type == nil {
 			return in.compositeLit(lit, et, sc)
 		}
-		return in.typed(copyValue(in.eval(x, sc)), et, x)
+		return in.evalTo(x, sc, et)
 	}
 	if syncName(t) != "" {
 		return in.Zero(t, e) // sync.Mutex{}, sync.WaitGroup{}: a fresh zero
@@ -716,6 +715,7 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		for _, elt := range e.Elts {
 			kv := elt.(*ast.KeyValueExpr)
 			k := elemValue(kv.Key, u.Key())
+			in.checkKey(k, kv.Key)
 			in.checkNaNKey(k, kv.Key)
 			v := elemValue(kv.Value, u.Elem())
 			if entry := in.same.find(m, k); entry != nil {
@@ -744,9 +744,7 @@ func (in *Interp) selector(e *ast.SelectorExpr, sc *Scope) Value {
 		}
 	}
 	if sel, ok := in.m.Info.Selections[e]; ok && sel.Kind() == types.MethodVal {
-		if decl := in.m.Funcs[sel.Obj().(*types.Func)]; decl != nil && decl.Body != nil {
-			return &FuncVal{Decl: decl, Recv: in.receiver(e, e, sel, sc)}
-		}
+		return in.methodValue(e, sel, sc)
 	}
 	in.unsupported(e, "this method used as a value")
 	return nil
@@ -776,7 +774,8 @@ func (in *Interp) index(e *ast.IndexExpr, sc *Scope, commaOK bool) Value {
 	x := in.eval(e.X, sc)
 	switch xv := x.(type) {
 	case *MapObj:
-		k := in.eval(e.Index, sc)
+		k := in.evalTo(e.Index, sc, in.typeOf(e.X).Underlying().(*types.Map).Key())
+		in.checkKey(k, e.Index)
 		var entry *MapEntry
 		if xv != nil {
 			entry = in.same.find(xv, k)
@@ -883,17 +882,17 @@ func (in *Interp) moveInto(at ast.Node, slot *Value, v Value) {
 	*slot = v
 }
 
-// store assigns v to the place e names.
-func (in *Interp) store(e ast.Expr, sc *Scope, v Value) {
-	in.place(e, sc)(v)
+// store assigns v, of type from, to the place e names.
+func (in *Interp) store(e ast.Expr, sc *Scope, v Value, from types.Type) {
+	in.place(e, sc)(v, from)
 }
 
 // place evaluates the operands of an assignment's left side (indexes and
 // pointers) and returns the store into the place they name. Go evaluates
 // them, and the right side, before it assigns anything.
-func (in *Interp) place(e ast.Expr, sc *Scope) func(Value) {
+func (in *Interp) place(e ast.Expr, sc *Scope) func(v Value, from types.Type) {
 	set := in.placeOf(e, sc)
-	return func(v Value) { set(in.typed(v, in.typeOf(e), e)) }
+	return func(v Value, from types.Type) { set(in.assignTo(v, from, in.typeOf(e), e)) }
 }
 
 func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
@@ -917,11 +916,12 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 	case *ast.IndexExpr:
 		switch xv := in.eval(e.X, sc).(type) {
 		case *MapObj:
-			k := copyValue(in.eval(e.Index, sc))
+			k := in.evalTo(e.Index, sc, in.typeOf(e.X).Underlying().(*types.Map).Key())
 			return func(v Value) {
 				if xv == nil {
 					in.runtimeErr(e, "assignment to entry in nil map")
 				}
+				in.checkKey(k, e.Index)
 				in.checkNaNKey(k, e.Index)
 				if entry := in.same.find(xv, k); entry != nil {
 					in.setSlot(e, &entry.Val, v)
@@ -1000,7 +1000,7 @@ func (in *Interp) update(s ast.Node, x ast.Expr, sc *Scope, op token.Token, y fu
 	set := in.place(x, sc)
 	cur := in.eval(x, sc)
 	in.once = outer
-	set(in.binop(s, op, cur, y(cur), in.typeOf(x), in.typeOf(x)))
+	set(in.binop(s, op, cur, y(cur), in.typeOf(x), in.typeOf(x)), in.typeOf(x))
 }
 
 // onceCall evaluates a call in the left side of x op= y, which is read and
@@ -1032,11 +1032,9 @@ func isTimerPtr(t types.Type) bool {
 	return named.Obj().Name() == "Timer" || named.Obj().Name() == "Ticker"
 }
 
-// checkMapKey refuses map keys keyString cannot tell apart as Go does.
+// checkMapKey refuses map keys keyString cannot tell apart as Go does. What
+// an interface in a key holds is checked with the key: see checkKey.
 func (in *Interp) checkMapKey(key types.Type, at ast.Node) {
-	if holdsInterface(key) {
-		in.unsupported(at, "map keys that are or hold an interface other than error")
-	}
 	if isTimePkgTime(key) {
 		return
 	}
@@ -1064,32 +1062,7 @@ func (in *Interp) checkNaNKey(k Value, at ast.Node) {
 	}
 }
 
-func isErrorType(t types.Type) bool {
-	return types.Identical(t.Underlying(), types.Universe.Lookup("error").Type().Underlying())
-}
-
 func isTimePkgTime(t types.Type) bool {
 	n, ok := t.(*types.Named)
 	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "time" && n.Obj().Name() == "Time"
-}
-
-// holdsInterface reports whether a value of type t is, or has inside it, an
-// interface other than error.
-func holdsInterface(t types.Type) bool {
-	if t == nil || t == types.Typ[types.UntypedNil] || isErrorType(t) || isTimePkgTime(t) {
-		return false
-	}
-	switch u := t.Underlying().(type) {
-	case *types.Interface:
-		return true
-	case *types.Struct:
-		for i := 0; i < u.NumFields(); i++ {
-			if holdsInterface(u.Field(i).Type()) {
-				return true
-			}
-		}
-	case *types.Array:
-		return holdsInterface(u.Elem())
-	}
-	return false
 }

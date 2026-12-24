@@ -61,7 +61,9 @@ lộ trình, mục giá trị nhất đứng đầu mỗi phần.
 - [x] Giá trị hàm và closure (bắt biến theo tham chiếu, biến lặp riêng cho mỗi vòng),
       với `slices.SortFunc`, `sort.Slice` và các dạng stable chạy chính sort của Go.
       Chỉ có ở engine gốc.
-- [ ] Interface ngoài `error`, type switch và type assertion, generics.
+- [x] Interface, type switch và type assertion, kiểu lỗi của riêng bạn với `errors.Is`
+      và `errors.As`. Chỉ có ở engine gốc.
+- [ ] Generics.
 - [ ] Check: hàm exported `func() error` làm quy tắc phải trả nil (loại check chỉ cần
       chạy được của tla-py).
 
