@@ -253,7 +253,7 @@ func (in *Interp) commit(t *Task, s ast.Stmt, sc *Scope, sync bool, pre []CommCa
 	if op := t.Op; op != nil && op.Node == s {
 		t.Op = nil
 		if op.Closed {
-			in.runtimeErr(s, "send on closed channel")
+			in.fail(s, crashPlain, "send on closed channel")
 		}
 		return op.Chosen, op.Val, op.OK, false
 	}
@@ -323,7 +323,7 @@ func (in *Interp) perform(at ast.Node, c CommCase) (Value, bool) {
 	ch := c.Ch
 	if c.Send {
 		if ch.Closed {
-			in.runtimeErr(at, "send on closed channel")
+			in.fail(at, crashPlain, "send on closed channel")
 		}
 		if len(ch.RecvQ) > 0 {
 			in.wake(ch.RecvQ[0], c.Val, true, false)
@@ -395,10 +395,10 @@ func dropWaiter(q []Waiter, task int) []Waiter {
 func (in *Interp) closeChan(at ast.Node, v Value) {
 	ch, _ := v.(*ChanObj)
 	if ch == nil {
-		in.runtimeErr(at, "close of nil channel")
+		in.fail(at, crashPlain, "close of nil channel")
 	}
 	if ch.Closed {
-		in.runtimeErr(at, "close of closed channel")
+		in.fail(at, crashPlain, "close of closed channel")
 	}
 	ch.Closed = true
 	for len(ch.RecvQ) > 0 {
@@ -416,7 +416,7 @@ func (in *Interp) makeChan(call *ast.CallExpr, t *types.Chan, sc *Scope) Value {
 		n = in.evalInt(call.Args[1], sc)
 	}
 	if n < 0 {
-		in.runtimeErr(call, "makechan: size out of range")
+		in.fail(call, crashPlain, "makechan: size out of range")
 	}
 	return &ChanObj{Elem: t.Elem(), Cap: int(n)}
 }
@@ -590,7 +590,7 @@ func (in *Interp) timerLibrary(call *ast.CallExpr, name string, a []Value) (Valu
 		return TimerVal{Ch: in.newTimer(durArg(a[0]), 0)}, true
 	case "time.NewTicker":
 		if durArg(a[0]) <= 0 {
-			in.runtimeErr(call, "non-positive interval for NewTicker")
+			in.fail(call, crashString, "non-positive interval for NewTicker")
 		}
 		return TimerVal{Ch: in.newTimer(durArg(a[0]), durArg(a[0])), Ticker: true}, true
 	case "time.Tick":
@@ -617,7 +617,7 @@ func (in *Interp) timerLibrary(call *ast.CallExpr, name string, a []Value) (Valu
 	case "time.Ticker.Reset":
 		ch := in.timerArg(call, a[0])
 		if durArg(a[1]) <= 0 {
-			in.runtimeErr(call, "non-positive interval for Ticker.Reset")
+			in.fail(call, crashString, "non-positive interval for Ticker.Reset")
 		}
 		ch.Timer.When, ch.Timer.Period = in.now().Add(durArg(a[1])), durArg(a[1])
 		return Tuple{}, true

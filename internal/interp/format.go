@@ -59,8 +59,7 @@ func (in *Interp) sprint(call *ast.CallExpr, args []Value, line bool) string {
 	wasString := true
 	for i := range args {
 		// Sprint puts a space between two operands when neither is a string
-		x, _ := args[i].(IfaceVal)
-		isString := x.T != nil && basicInfo(x.T.Type)&types.IsString != 0
+		isString := isStringOperand(args[i])
 		if i > 0 && (line || !isString && !wasString) {
 			b.WriteString(" ")
 		}
@@ -136,7 +135,7 @@ func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value) Value 
 		if arg >= len(args) {
 			return
 		}
-		if w := args[arg]; in.holds(w, errorType) {
+		if w := args[arg]; in.holds(call, w, errorType) {
 			if e.Wrap != nil {
 				in.unsupported(call, "fmt.Errorf with several %%w")
 			}
@@ -151,7 +150,7 @@ func (in *Interp) errorf(call *ast.CallExpr, format string, args []Value) Value 
 // arg is one operand of fmt.
 func (g *goValues) arg(x Value) any {
 	if e, ok := x.(*ErrorObj); ok {
-		return errors.New(e.Msg)
+		return g.library(e)
 	}
 	i, ok := x.(IfaceVal)
 	if !ok {
@@ -212,12 +211,16 @@ func (w withMethod) Format(s fmt.State, verb rune) {
 		return
 	}
 	spec := fmt.FormatString(s, verb)
+	g := w.f.g
 	defer func() {
 		if r := recover(); r != nil {
+			switch r.(type) {
+			case *RuntimeError, *Refusal: // fmt prints %!v(PANIC=...) and goes on
+				r = &Unsupported{g.in.m.Pos(g.at.Pos()), "a String or Error method that panics inside fmt"}
+			}
 			w.f.g.failed = r
 		}
 	}()
-	g := w.f.g
 	if !strings.ContainsRune("vsxXq", verb) {
 		if _, ok := w.f.v.(PtrVal); ok {
 			g.in.unsupported(g.at, "a pointer with the format verb %%%c", verb)
@@ -232,6 +235,43 @@ func (w withMethod) Format(s fmt.State, verb rune) {
 		g.in.unsupported(g.at, "the method %s of a value printed by fmt", w.f.m.Name())
 	}
 	fmt.Fprintf(s, spec, g.in.callUser(g.at, decl, copyValue(w.f.v), nil))
+}
+
+// library is an error that the model did not make itself.
+func (g *goValues) library(e *ErrorObj) error {
+	if e.Runtime {
+		return crashText{g, e.Msg}
+	}
+	return errors.New(e.Msg)
+}
+
+// crashText is a runtime error, whose Go type a verb such as %d would show.
+type crashText struct {
+	g    *goValues
+	text string
+}
+
+func (c crashText) Error() string { return c.text }
+
+func (c crashText) Format(s fmt.State, verb rune) {
+	if !strings.ContainsRune("vsxXq", verb) {
+		c.g.failed = &Unsupported{c.g.in.m.Pos(c.g.at.Pos()), "a runtime error with the format verb %" + string(verb)}
+		return
+	}
+	fmt.Fprintf(s, fmt.FormatString(s, verb), c.text)
+}
+
+// isStringOperand reports whether Sprint takes x for a string. Some of the
+// runtime's errors are strings underneath, and the others are structs.
+func isStringOperand(x Value) bool {
+	switch x := x.(type) {
+	case IfaceVal:
+		return basicInfo(x.T.Type)&types.IsString != 0
+	case *ErrorObj:
+		return x != nil && x.Runtime && !strings.Contains(x.Msg, "out of range [") &&
+			!strings.HasPrefix(x.Msg, "interface conversion") && !strings.HasPrefix(x.Msg, "panic called")
+	}
+	return false
 }
 
 var (
@@ -388,7 +428,7 @@ func (g *goValues) fill(out reflect.Value, v Value, t types.Type, methods bool) 
 		if !methods {
 			g.in.unsupported(g.at, "printing an error in an unexported field: fmt prints its address")
 		}
-		out.Set(reflect.ValueOf(errors.New(v.Msg)))
+		out.Set(reflect.ValueOf(g.library(v)))
 	case IfaceVal:
 		x := reflect.New(g.typ(v.T.Type, methods)).Elem()
 		g.fill(x, v.Val, v.T.Type, methods)

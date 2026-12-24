@@ -55,7 +55,7 @@ var examples = []struct{ path, title string }{
 // tla-go runs, and common others, so that a model that uses those is told
 // what is not supported, as on the command line.
 var playgroundPackages = []string{"bytes", "cmp", "context", "errors", "fmt", "io", "log", "maps", "math",
-	"math/rand", "os", "reflect", "slices", "sort", "strconv", "strings", "sync", "sync/atomic", "time", "unicode",
+	"math/rand", "os", "reflect", "runtime", "slices", "sort", "strconv", "strings", "sync", "sync/atomic", "time", "unicode",
 	"unicode/utf8"}
 
 // buildPlayground writes the playground page and compiles the checker to

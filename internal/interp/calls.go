@@ -293,7 +293,7 @@ func (in *Interp) invoke(call *ast.CallExpr, fn *callable, args []Value) Value {
 	case callMutexUnlock:
 		mu := fn.recv.(*MutexObj)
 		if !mu.Held {
-			in.runtimeErr(call, "fatal error: sync: unlock of unlocked mutex")
+			in.fail(call, crashFatal, "fatal error: sync: unlock of unlocked mutex")
 		}
 		mu.Held = false
 		return Tuple{}
@@ -321,6 +321,9 @@ func (in *Interp) invoke(call *ast.CallExpr, fn *callable, args []Value) Value {
 		if fn.name == "close" { // defer close(ch)
 			in.closeChan(call, args[0])
 			return Tuple{}
+		}
+		if fn.name == "panic" {
+			in.raise(call, args[0])
 		}
 		in.unsupported(call, "deferring the builtin %s", fn.name)
 	}
@@ -382,6 +385,7 @@ func (in *Interp) callUser(call ast.Node, decl *ast.FuncDecl, recv Value, args [
 // callFunc runs a declared function or a literal to its end.
 func (in *Interp) callFunc(call ast.Node, fn ast.Node, recv Value, args []Value, env *Scope) Value {
 	t := in.newCallTask(fn, recv, args, call, env)
+	t.panic, in.next = in.next, nil
 	status, results := in.run(t, true)
 	if status != statusDone {
 		name := "a function literal"
@@ -409,7 +413,7 @@ func (in *Interp) CallStepRule(decl *ast.FuncDecl, step *Step, old *State) (Valu
 }
 
 func (in *Interp) callRule(decl *ast.FuncDecl, s *State) (v Value, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	in.globals = s.Globals
 	in.cur = nil // a rule reads the state; it does not send, receive or start goroutines
 	in.clock = s.Clock
@@ -526,6 +530,11 @@ func growCap(old, needed int, elem types.Type) int {
 }
 
 var goSizes = types.SizesFor("gc", "amd64")
+
+const (
+	maxAlloc = 1 << 48 // the bytes Go lets one object have
+	maxElems = 1 << 24 // the elements tla-go lets a slice or string have
+)
 
 func hasPointers(t types.Type) bool {
 	switch u := t.Underlying().(type) {
@@ -677,8 +686,18 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 			if len(call.Args) > 2 {
 				c = int(in.evalInt(call.Args[2], sc))
 			}
-			if n < 0 || c < n {
+			most := maxAlloc
+			if size := int(goSizes.Sizeof(u.Elem())); size > 0 {
+				most /= size
+			}
+			if n < 0 || n > most {
 				in.runtimeErr(call, "makeslice: len out of range")
+			}
+			if c < n || c > most {
+				in.runtimeErr(call, "makeslice: cap out of range")
+			}
+			if c > maxElems {
+				in.unsupported(call, "a slice of %d elements", c)
 			}
 			elems := make([]Value, c)
 			for i := range elems {
@@ -723,7 +742,9 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		return best
 	case "panic":
 		v := in.evalTo(call.Args[0], sc, types.Universe.Lookup("any").Type())
-		panic(&Refusal{Pos: in.m.Pos(call.Pos()), Msg: in.panicMessage(call, v), Value: v, call: call, globals: in.globals})
+		in.raise(call, v)
+	case "recover":
+		return in.recover()
 	case "print", "println":
 		for _, a := range call.Args {
 			in.eval(a, sc)
@@ -814,7 +835,10 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	case "strings.Repeat":
 		n := a[1].(int64)
 		if n < 0 {
-			in.runtimeErr(call, "strings: negative Repeat count")
+			in.fail(call, crashString, "strings: negative Repeat count")
+		}
+		if len(s(0)) > 0 && n > maxElems/int64(len(s(0))) {
+			in.unsupported(call, "a string of more than %d bytes", maxElems)
 		}
 		return strings.Repeat(s(0), int(n))
 	case "strings.Replace":
@@ -940,7 +964,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	case "slices.Max", "slices.Min":
 		elems := a[0].(SliceVal).elems()
 		if len(elems) == 0 {
-			in.runtimeErr(call, "%s: empty list", name)
+			in.fail(call, crashString, "%s: empty list", name)
 		}
 		best := elems[0]
 		for _, e := range elems[1:] {

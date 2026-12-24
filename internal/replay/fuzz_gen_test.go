@@ -3,6 +3,7 @@ package replay
 import (
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strings"
 )
 
@@ -14,6 +15,8 @@ import (
 //     order of a call and a variable read in one expression is not fixed
 //     (fx, which only logs that it ran, may be anywhere: calls are ordered);
 //   - the body of a range over a map does not depend on the order;
+//   - a case that recovers from panics logs nothing in an expression: Go may
+//     run fx(1) before or after the index in xs[9] + fx(1) panics;
 //   - a float is not converted to an integer it may not fit.
 const fuzzPrelude = `package m
 
@@ -264,6 +267,8 @@ var (
 
 func fx(n int) int { show("fx" + strconv.Itoa(n)); return n }
 
+func quiet(n int) int { return n }
+
 func show(s string) {
 	if len(log) < 60 {
 		log = append(log, clip(s))
@@ -304,18 +309,19 @@ type fvar struct {
 }
 
 type fuzzer struct {
-	r      *rand.Rand
-	vars   []fvar
-	n      int // names used
-	prefix string
-	action bool     // the body is an action's own: it may yield
-	loops  []string // the labels of the enclosing loops
-	calm   int      // no yield, return or panic: inside a closure or a map range
-	depth  int      // statement nesting
-	result string   // the enclosing function's result type
-	muts   []string // the case's helpers that change variables
-	named  bool     // the result is named "res"
-	params bool     // the enclosing function has type parameters T and U
+	r        *rand.Rand
+	vars     []fvar
+	n        int // names used
+	prefix   string
+	action   bool     // the body is an action's own: it may yield
+	loops    []string // the labels of the enclosing loops
+	calm     int      // no yield, return or panic: inside a closure or a map range
+	depth    int      // statement nesting
+	result   string   // the enclosing function's result type
+	muts     []string // the case's helpers that change variables
+	named    bool     // the result is named "res"
+	recovers bool     // the case has a recover
+	params   bool     // the enclosing function has type parameters T and U
 }
 
 var fuzzGlobals = []fvar{
@@ -847,7 +853,28 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		g.compound(b)
 		return
 	}
-	switch g.r.Intn(45) {
+	switch g.r.Intn(48) {
+	case 45, 46: // what panics here goes no further
+		g.recovers = true
+		outer := *g
+		w("func() {")
+		if g.one(3) {
+			w("defer func() { show(fmt.Sprint(recover() == nil)) }()")
+		}
+		w("defer func() { r := recover(); _, ok := r.(error); show(fmt.Sprint(\"rec \", ok, r)) }()")
+		g.action, g.loops, g.calm, g.result, g.named, g.muts = false, nil, 0, "", false, nil
+		g.block(b, 1+g.r.Intn(3))
+		if g.one(2) {
+			w("%s", g.pick("gq.A++", "gmn[\"a\"]++", "gsl[len(gsl)]++", "gsl = gsl[2:gi&1]", "gi /= gi&0", "gi = ga.(Has[int]).Get()", "gsu = ga.(Summer)",
+				"gma[any(gsl)]++", "panic(gerr)", "panic(gs)", "panic(errBase)", "panic(ErrK{gk})", "gsl = make([]int, gj)", "gi = gfn(1)", "gst = *gq", "gs = gs[gi:]", "_ = gsl[gi:gj:4]"))
+		}
+		w("}()")
+		n := g.n
+		outer.recovers = g.recovers
+		*g = outer
+		g.n = n
+	case 47:
+		w("show(fmt.Sprint(recover()))")
 	case 41:
 		x := g.variable("[]S", true)
 		w("if len(%s) < 6 { %s = append(%s, %s) }", x, g.variable("[]S", true), x, g.pick(g.expr("S", 1), "gst", "gss[0]", "gss[:1]..."))
@@ -1012,12 +1039,20 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		w("return x + %s", g.expr("int", 1))
 		w("}")
 		n := g.n
+		outer.recovers = g.recovers
 		*g = outer
 		g.n = n
 		g.define(b, name, "func(int) int", false)
 		w("%s = %s(%s)", g.variable("int", true), name, g.expr("int", 1))
 	case 22:
-		if g.calm == 0 {
+		if g.calm == 0 && g.one(3) {
+			g.recovers = true
+			then := g.pick("", "", g.f("%s = x", g.variable("int", true)), `if x&1 == 0 { panic("again") }`, "panic(r)")
+			if g.named {
+				then = "res ^= x"
+			}
+			w("defer func(x int) { if r := recover(); r != nil { show(fmt.Sprint(\"got \", r)); %s } }(%s)", then, g.expr("int", 1))
+		} else if g.calm == 0 {
 			w("defer func(x int) { %s = x %s %s; show(\"defer\") }(%s)", g.variable("int", true), g.pick("+", "^"), g.variable("int", false), g.expr("int", 1))
 		}
 	case 23:
@@ -1219,5 +1254,10 @@ func fuzzCase(r *rand.Rand) string {
 		body(2 + r.Intn(5))
 		b.WriteString("}\n")
 	}
+	if g.recovers {
+		return fxCall.ReplaceAllString(b.String(), "quiet")
+	}
 	return b.String()
 }
+
+var fxCall = regexp.MustCompile(`\bfx\b`)

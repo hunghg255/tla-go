@@ -138,7 +138,7 @@ func product(combos [][]Value, vals []Value) [][]Value {
 
 // ArgCombos lists every argument list an action is called with.
 func (in *Interp) ArgCombos(a *model.Action) (out [][]Value, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	combos := [][]Value{{}}
 	for _, p := range a.Params {
 		var vals []Value
@@ -173,7 +173,7 @@ func (in *Interp) constArg(tv types.TypeAndValue, t types.Type, at ast.Node) Val
 // ConstArgs evaluates Go constant expressions as the arguments of a, for
 // a call that --replay names outside the values a check tries.
 func (in *Interp) ConstArgs(a *model.Action, srcs []string) (out []Value, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	if len(srcs) != len(a.Params) {
 		return nil, fmt.Errorf("%s takes %d arguments, not %d", a.Name, len(a.Params), len(srcs))
 	}
@@ -192,7 +192,7 @@ func (in *Interp) ConstArgs(a *model.Action, srcs []string) (out []Value, err er
 
 // InitStates builds every initial state.
 func (in *Interp) InitStates() (out []*State, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	combos := [][]Value{{}}
 	var anyVars []*model.Var
 	for _, v := range in.m.Vars {
@@ -309,7 +309,7 @@ func (in *Interp) ResumeWith(s *State, i int, choices []int) (*Step, error) {
 }
 
 func (in *Interp) start(s *State, action int, args []Value) (step *Step, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	next, same := clone(s)
 	in.globals = next.Globals
 	in.cur = next
@@ -360,7 +360,7 @@ func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 			}
 		}()
 	}
-	defer catch(&err)
+	defer in.catch(&err)
 	next, same := clone(s)
 	t := next.Tasks[i]
 	t.Waiting = nil

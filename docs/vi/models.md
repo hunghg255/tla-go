@@ -77,7 +77,9 @@ trạng thái, theo mọi thứ tự. Các hàm này là action.
   đọc lên như một điều kiện tiên quyết.
 - `panic` do chính model gây ra sẽ từ chối lời gọi, như thể nó chưa từng xảy
   ra. `--strict-panics` (hoặc `--crashes`) báo cả các panic này, trừ những
-  cái action đã khai báo bằng `//tla:expected ErrX`.
+  cái action đã khai báo bằng `//tla:expected ErrX`. Panic mà model tự
+  recover (`defer` và `recover`) thì không thuộc loại nào: lời gọi chạy tiếp
+  như trong Go, và các thay đổi của nó được giữ lại.
 - Lỗi runtime của Go (chỉ số ngoài phạm vi, ghi vào map nil, chia cho 0,
   dereference con trỏ nil) là bug và làm phép kiểm thất bại (exit 12).
 - `//tla:max_calls N` cho action bắt đầu nhiều nhất N lần trong một chuỗi

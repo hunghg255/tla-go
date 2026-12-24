@@ -155,6 +155,9 @@ func (in *Interp) equal(at ast.Node, x, y Value) bool {
 			if !ok {
 				panic(r)
 			}
+			if u.t == nil {
+				in.unsupported(at, "comparing two runtime errors")
+			}
 			if holdsSync(u.t) {
 				in.unsupported(at, "comparing values that hold a sync.Mutex, RWMutex or WaitGroup")
 			}
@@ -168,6 +171,10 @@ func (in *Interp) equal(at ast.Node, x, y Value) bool {
 // tla-go can't have as a key.
 func (in *Interp) checkKey(k Value, at ast.Node) {
 	switch k := k.(type) {
+	case *ErrorObj:
+		if k != nil && k.Runtime {
+			in.unsupported(at, "a runtime error as a map key")
+		}
 	case IfaceVal:
 		if !types.Comparable(k.T.Type) {
 			in.runtimeErr(at, "hash of unhashable type %s", model.TypeName(k.T.Type))
@@ -214,6 +221,12 @@ func (in *Interp) dispatch(at ast.Node, v Value, m *types.Func) *callable {
 		}
 		if isInterface(recvType(f)) { // a struct that embeds an interface
 			return in.dispatch(at, recv, f)
+		}
+		if ptr, ok := d.T.Type.(*types.Pointer); ok && len(path) == 1 && isNilValue(recv) {
+			if _, wantPtr := recvType(f).(*types.Pointer); !wantPtr {
+				named := types.Unalias(ptr.Elem()).(*types.Named)
+				in.fail(at, crashVague, "value method %s.%s.%s called using nil *%[2]s pointer", f.Pkg().Name(), bareName(named), f.Name())
+			}
 		}
 		return in.method(at, f, in.asReceiver(at, recv, f))
 	}
@@ -274,15 +287,22 @@ func (in *Interp) methodValue(e *ast.SelectorExpr, sel model.Selection, sc *Scop
 
 // holds reports whether the interface value x holds a t, or, where t is an
 // interface, something that has t's methods.
-func (in *Interp) holds(x Value, t types.Type) bool {
+func (in *Interp) holds(at ast.Node, x Value, t types.Type) bool {
 	iface, _ := t.Underlying().(*types.Interface)
 	switch x := x.(type) {
 	case *ErrorObj:
+		if x != nil && x.Runtime && strings.HasPrefix(t.String(), "*runtime.") {
+			in.unsupported(at, "asking for the runtime's error type %s", model.TypeName(t))
+		}
 		if !isInterface(t) || x == nil {
 			return false
 		}
 		for i := 0; i < iface.NumMethods(); i++ {
 			m := iface.Method(i)
+			sig := m.Type().(*types.Signature)
+			if x.Runtime && m.Name() == "RuntimeError" && sig.Params().Len()+sig.Results().Len() == 0 {
+				continue
+			}
 			if m.Name() != "Error" && !(m.Name() == "Unwrap" && !isNilValue(x.Wrap)) || !in.isErrorMethod(m) {
 				return false
 			}
@@ -328,7 +348,7 @@ func as(x Value, t types.Type) Value {
 func (in *Interp) typeAssert(e *ast.TypeAssertExpr, sc *Scope, commaOK bool) Value {
 	x := in.eval(e.X, sc)
 	t := in.typeOf(e.Type)
-	if in.holds(x, t) {
+	if in.holds(e, x, t) {
 		if commaOK {
 			return Tuple{as(x, t), true}
 		}
@@ -345,16 +365,20 @@ func (in *Interp) typeAssert(e *ast.TypeAssertExpr, sc *Scope, commaOK bool) Val
 	case IfaceVal:
 		if iface, ok := t.Underlying().(*types.Interface); ok {
 			missing, _ := types.MissingMethod(v.T.Type, iface, true)
-			in.runtimeErr(e, "interface conversion: %s is not %s: missing method %s", model.TypeName(v.T.Type), model.TypeName(t), missing.Name())
+			in.fail(e, crashPlain, "interface conversion: %s is not %s: missing method %s", model.TypeName(v.T.Type), model.TypeName(t), missing.Name())
 		}
-		in.runtimeErr(e, "interface conversion: %s is %s, not %s", static, model.TypeName(v.T.Type), model.TypeName(t))
+		same := ""
+		if model.TypeName(v.T.Type) == model.TypeName(t) {
+			same = " (types from different scopes)"
+		}
+		in.fail(e, crashPlain, "interface conversion: %s is %s, not %s%s", static, model.TypeName(v.T.Type), model.TypeName(t), same)
 	case *ErrorObj:
-		in.runtimeErr(e, "interface conversion: %s is an error of the standard library, not %s", static, model.TypeName(t))
+		in.fail(e, crashVague, "interface conversion: %s is an error of the standard library, not %s", static, model.TypeName(t))
 	}
 	if isInterface(t) {
 		static = "interface"
 	}
-	in.runtimeErr(e, "interface conversion: %s is nil, not %s", static, model.TypeName(t))
+	in.fail(e, crashPlain, "interface conversion: %s is nil, not %s", static, model.TypeName(t))
 	return nil
 }
 
@@ -386,7 +410,7 @@ clauses:
 				if !isNilValue(x) {
 					continue
 				}
-			} else if !in.holds(x, tv.Type) {
+			} else if !in.holds(e, x, tv.Type) {
 				continue
 			} else if len(clause.List) == 1 {
 				as1 = tv.Type
@@ -473,11 +497,11 @@ func (in *Interp) errorsAs(call *ast.CallExpr, sc *Scope) Value {
 	err := in.evalTo(call.Args[0], sc, errorType)
 	set, t := in.place(x, sc), in.typeOf(x)
 	if !isInterface(t) && !types.Implements(t, errorType.Underlying().(*types.Interface)) {
-		in.runtimeErr(call, "errors: *target must be interface or implement error")
+		in.fail(call, crashString, "errors: *target must be interface or implement error")
 	}
 	for ; !isNilValue(err); err = in.unwrap(call, err, true) {
 		in.tick(call)
-		if in.holds(err, t) {
+		if in.holds(call, err, t) {
 			set(as(err, t), t)
 			return true
 		}
@@ -512,7 +536,7 @@ func (in *Interp) panicMessage(call *ast.CallExpr, v Value) (msg string) {
 // PanickedWith reports whether a call panicked with the error that the
 // variable numbered idx holds, or one that wraps it.
 func (in *Interp) PanickedWith(r *Refusal, idx int) (is bool, err error) {
-	defer catch(&err)
+	defer in.catch(&err)
 	in.globals, in.cur, in.steps = r.globals, nil, 0
 	return in.errorIs(r.call, r.Value, r.globals[idx]), nil
 }

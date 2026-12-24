@@ -19,7 +19,7 @@ never guesses. `tla-go --explain` lists what is checked.
 | Types | `bool`, every integer type (wrapping as Go does, unsigned included), `float32`/`float64`, `string`, structs, arrays, slices, maps, pointers to structs, named types and their constants, interfaces (`error`, `any`, your own, embedded ones), `sync.Mutex` |
 | Statements | `if` (with init), `for` (three-clause, condition, infinite), `range` over ints, slices, arrays, strings and maps, `switch` (with init, no tag, `fallthrough`), type switches, type assertions (`x.(T)` and `v, ok := x.(T)`), labels with `break`/`continue`, `return` (named results too), `defer` (any call), `:=`, `=`, `op=`, `++`/`--`, multiple assignment |
 | Functions | functions and methods (value and pointer receivers) declared in the model, generic functions and types, variadic helpers, several results, `func init()`; function values: function literals (closures), declared functions and method values used as values, function-typed variables, fields, slice elements and results, calling them, `defer func() {...}()` |
-| Builtins | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
+| Builtins | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `recover`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, error types of your own, `fmt.Errorf` (with `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (verbs `%v %s %w %q %d %x %X %o %b %c %U`) |
@@ -71,6 +71,13 @@ Semantics to know:
   closure kept in a state variable can change a local of a call paused at
   `tla.Yield`). Each iteration of a `for` loop has its own loop variables
   (Go 1.22). Calling a nil function is a runtime error.
+- **A panic runs the deferred calls**, and `recover` stops it as in Go:
+  only in the function that was deferred, not in one it calls. The changes
+  made before the panic stay. A runtime error is recovered as an `error`
+  with Go's own text (`runtime error: index out of range [5] with length
+  3`). Nothing recovers a fatal error (an unlock of an unlocked mutex) or
+  `tla.Assume`. tla-go stops with `unsupported` where the text is not
+  certain, and at the runtime's own types (`*runtime.TypeAssertionError`).
 - **Sorting with a function is Go's own sort.** `slices.SortFunc`,
   `sort.Slice` and their stable forms run the standard library's code, so
   equal elements end in the same order, and the function is called as
@@ -92,7 +99,9 @@ and through pointers.
 
 The Go spec leaves one order open: in `n += f()` or `n + f()`, where `f`
 changes `n`, tla-go reads `n` first, and the Go compiler usually calls `f`
-first. Write `d := f(); n += d` to fix the order.
+first. Write `d := f(); n += d` to fix the order. The same goes for
+`xs[9] + f()` in a function that recovers: the index may panic before or
+after `f` runs.
 
 The native engine is fuzzed against the Go compiler: random programs run
 on both, and every variable must agree after every step
@@ -130,7 +139,7 @@ The translator covers what the native engine does, except:
   integers above the largest `int64`;
 - pointers, except a method's pointer receiver (translated as an alias of
   the variable it points to);
-- `defer`, except `defer mu.Unlock()` in an action's own body;
+- `recover`, and `defer`, except `defer mu.Unlock()` in an action's own body;
 - `tla.Yield` inside a loop or a switch, or inside a helper (put it in the
   action's own straight-line code or `if` branches);
 - `mu.Lock()` inside a loop; labeled `break`/`continue`;

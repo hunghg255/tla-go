@@ -119,7 +119,8 @@ just as at `tla.Yield()`.
 - **A panic in a goroutine** crashes the program, as in Go. The check
   always reports it (`A goroutine panicked`), even without
   `--strict-panics`. In an action, a panic still refuses the call. In a
-  goroutine there is no caller to refuse.
+  goroutine there is no caller to refuse. A goroutine that recovers from
+  its panic does not crash the program.
 
 A channel prints as its buffer and capacity: `chan[1, 2] (cap 2)`, or
 `chan[] (cap 0, closed)`. A goroutine is named by its call, `go

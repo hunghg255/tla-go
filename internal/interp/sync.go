@@ -239,7 +239,7 @@ func (in *Interp) waitGroupLibrary(call *ast.CallExpr, name string, a []Value) (
 func (in *Interp) addWaitGroup(at ast.Node, wg *WaitGroupObj, delta int) {
 	wg.Count += delta
 	if wg.Count < 0 {
-		in.runtimeErr(at, "sync: negative WaitGroup counter")
+		in.fail(at, crashString, "sync: negative WaitGroup counter")
 	}
 	if wg.Count == 0 {
 		for _, id := range wg.Waiters {
@@ -254,7 +254,7 @@ func (in *Interp) waitStmt(t *Task, s *ast.ExprStmt, wg *WaitGroupObj, sync bool
 	if op := t.Op; op != nil && op.Node == s {
 		t.Op = nil
 		if wg.Count != 0 || len(wg.Waiters) > 0 {
-			in.runtimeErr(s, "sync: WaitGroup is reused before previous Wait has returned")
+			in.fail(s, crashString, "sync: WaitGroup is reused before previous Wait has returned")
 		}
 		return false
 	}
@@ -338,7 +338,7 @@ func (in *Interp) rwMutexLibrary(call *ast.CallExpr, name string, a []Value) (Va
 
 func (in *Interp) rwUnlock(at ast.Node, rw *RWMutexObj) {
 	if !rw.W.Held {
-		in.runtimeErr(at, "fatal error: sync: Unlock of unlocked RWMutex")
+		in.fail(at, crashFatal, "fatal error: sync: Unlock of unlocked RWMutex")
 	}
 	for _, id := range rw.RQ { // they hold the lock now: Readers counts them already
 		in.wake(Waiter{Task: id}, nil, false, false)
@@ -349,7 +349,7 @@ func (in *Interp) rwUnlock(at ast.Node, rw *RWMutexObj) {
 
 func (in *Interp) rwRUnlock(at ast.Node, rw *RWMutexObj) {
 	if rw.Readers == 0 {
-		in.runtimeErr(at, "fatal error: sync: RUnlock of unlocked RWMutex")
+		in.fail(at, crashFatal, "fatal error: sync: RUnlock of unlocked RWMutex")
 	}
 	rw.Readers--
 	if rw.W.Held {

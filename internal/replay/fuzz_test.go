@@ -216,6 +216,9 @@ func fuzzCompare(m *model.Model, in *interp.Interp, s *interp.State, actions [2]
 				for _, s := range []string{"runtime error", "nil map", "interface conversion", "value method"} {
 					runtimeError = runtimeError || strings.Contains(event, s)
 				}
+				if event == "E panic: again" { // raised by a deferred call: a crash that it hides still counts
+					runtimeError = !strings.HasPrefix(msg, "panic")
+				}
 				if !strings.HasPrefix(event, "E panic") || runtimeError == strings.HasPrefix(msg, "panic") {
 					res.diff = fmt.Sprintf("%s: the interpreter fails with %q, Go gives %q", m.Actions[a].Name, msg, event)
 				}
@@ -298,7 +301,7 @@ func tlaDump() {
 	// Without optimizations: from Go 1.21 to 1.24 the optimizer may drop the
 	// panic of a nil pointer whose field is read but not used, a bug fixed
 	// in 1.25 that the fuzzer found again.
-	cmd := exec.Command("go", "run", "-gcflags=-N -l", ".")
+	cmd := exec.Command("go", "run", "-gcflags=tlagoreplay/...=-N -l", ".")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOFLAGS=-mod=mod", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
 	var stdout, stderr bytes.Buffer

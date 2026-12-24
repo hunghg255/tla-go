@@ -236,7 +236,9 @@ func Withdraw(amount int) {
 
 or on the command line: `tla-go model.go --crashes --expect ErrInsufficient`.
 A panic matches when `errors.Is(value, ErrInsufficient)`, so
-`panic(fmt.Errorf("withdraw: %w", ErrInsufficient))` matches too.
+`panic(fmt.Errorf("withdraw: %w", ErrInsufficient))` matches too. A panic
+that the code recovers from is not reported. A runtime error stays one when
+a deferred call only panics again with another value.
 
 ## Not supported yet
 
