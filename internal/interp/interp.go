@@ -34,7 +34,8 @@ type Interp struct {
 	m        *model.Model
 	opts     Options
 	globals  []Value
-	old      []Value // the state before the step, for tla.Old
+	old      []Value  // the state before the step, for tla.Old
+	same     identity // which objects of old are which of globals, in a rule about a step
 	steps    int
 	free     map[*ast.FuncLit][]string // freeVars, worked out once per literal
 	clock    int                       // the clock of the state being run
@@ -510,9 +511,9 @@ func (in *Interp) binop(at ast.Node, op token.Token, x, y Value, xt, rt types.Ty
 	}
 	switch op {
 	case token.EQL:
-		return equalValues(x, y)
+		return in.same.equal(x, y)
 	case token.NEQ:
-		return !equalValues(x, y)
+		return !in.same.equal(x, y)
 	}
 	if _, big := y.(uint64); big && (op == token.SHL || op == token.SHR) {
 		y = int64(math.MaxInt64) // a shift count that shifts everything out
@@ -716,7 +717,12 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 			kv := elt.(*ast.KeyValueExpr)
 			k := elemValue(kv.Key, u.Key())
 			in.checkNaNKey(k, kv.Key)
-			m.put(k, elemValue(kv.Value, u.Elem()))
+			v := elemValue(kv.Value, u.Elem())
+			if entry := in.same.find(m, k); entry != nil {
+				entry.Val = v // one key twice, by way of two pointers
+			} else {
+				m.put(k, v)
+			}
 		}
 		return m
 	}
@@ -773,7 +779,7 @@ func (in *Interp) index(e *ast.IndexExpr, sc *Scope, commaOK bool) Value {
 		k := in.eval(e.Index, sc)
 		var entry *MapEntry
 		if xv != nil {
-			entry = xv.Entries[keyString(k)]
+			entry = in.same.find(xv, k)
 		}
 		var v Value
 		if entry != nil {
@@ -917,7 +923,7 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 					in.runtimeErr(e, "assignment to entry in nil map")
 				}
 				in.checkNaNKey(k, e.Index)
-				if entry, ok := xv.Entries[keyString(k)]; ok {
+				if entry := in.same.find(xv, k); entry != nil {
 					in.setSlot(e, &entry.Val, v)
 				} else {
 					xv.put(k, copyValue(v))

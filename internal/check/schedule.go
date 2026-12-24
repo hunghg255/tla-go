@@ -183,7 +183,7 @@ func (c *Checker) runSchedule(text string) (*Result, error) {
 		j := c.push(step.Next, i, step.Label)
 		c.pendingCall = nil
 		for _, r := range c.m.StepRules {
-			v, err := c.in.CallRule(r.Decl, step.Next, s)
+			v, err := c.in.CallStepRule(r.Decl, step, s)
 			if err != nil {
 				return c.ruleError(err, r.Name, j, ""), nil
 			}

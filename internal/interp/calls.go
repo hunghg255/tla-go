@@ -378,18 +378,23 @@ func (in *Interp) callFunc(call ast.Node, fn ast.Node, recv Value, args []Value,
 	return results
 }
 
-// CallRule evaluates a rule function (no parameters) in state s; old, if
-// not nil, is the state before the step, for tla.Old.
-func (in *Interp) CallRule(decl *ast.FuncDecl, s, old *State) (v Value, err error) {
+// CallRule evaluates a rule function (no parameters) in state s.
+func (in *Interp) CallRule(decl *ast.FuncDecl, s *State) (Value, error) {
+	return in.callRule(decl, s)
+}
+
+// CallStepRule evaluates a rule about a step from state old, for tla.Old.
+func (in *Interp) CallStepRule(decl *ast.FuncDecl, step *Step, old *State) (Value, error) {
+	in.old, in.oldClock, in.same = old.Globals, old.Clock, step.same
+	defer func() { in.old, in.oldClock, in.same = nil, 0, nil }()
+	return in.callRule(decl, step.Next)
+}
+
+func (in *Interp) callRule(decl *ast.FuncDecl, s *State) (v Value, err error) {
 	defer catch(&err)
 	in.globals = s.Globals
 	in.cur = nil // a rule reads the state; it does not send, receive or start goroutines
 	in.clock = s.Clock
-	in.old, in.oldClock = nil, 0
-	if old != nil {
-		in.old, in.oldClock = old.Globals, old.Clock
-	}
-	defer func() { in.old = nil }()
 	in.steps, in.once = 0, nil
 	return in.callUser(decl, decl, nil, nil), nil
 }
@@ -617,7 +622,9 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 	case "delete":
 		m, _ := in.eval(call.Args[0], sc).(*MapObj)
 		if m != nil {
-			delete(m.Entries, keyString(in.eval(call.Args[1], sc)))
+			if e := in.same.find(m, in.eval(call.Args[1], sc)); e != nil {
+				delete(m.Entries, keyString(e.Key))
+			}
 		}
 		return Tuple{}
 	case "clear":
@@ -691,11 +698,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 	case "min", "max":
 		best := in.eval(call.Args[0], sc)
 		for _, a := range call.Args[1:] {
-			v := in.eval(a, sc)
-			c := compareValues(v, best)
-			if (name == "min" && c < 0) || (name == "max" && c > 0) {
-				best = v
-			}
+			best = pickValue(name, best, in.eval(a, sc))
 		}
 		return best
 	case "panic":
@@ -827,7 +830,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 	case "errors.New":
 		return &ErrorObj{Msg: s(0)}
 	case "errors.Is":
-		return ErrorIs(a[0], a[1])
+		return in.same.errorIs(a[0], a[1])
 	case "errors.Unwrap":
 		if e, ok := a[0].(*ErrorObj); ok && e != nil && e.Wrap != nil {
 			return e.Wrap
@@ -843,14 +846,14 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		return Tuple{}
 	case "slices.Contains":
 		for _, e := range a[0].(SliceVal).elems() {
-			if equalValues(e, a[1]) {
+			if in.same.equal(e, a[1]) {
 				return true
 			}
 		}
 		return false
 	case "slices.Index":
 		for i, e := range a[0].(SliceVal).elems() {
-			if equalValues(e, a[1]) {
+			if in.same.equal(e, a[1]) {
 				return int64(i)
 			}
 		}
@@ -912,10 +915,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		}
 		best := elems[0]
 		for _, e := range elems[1:] {
-			c := compareValues(e, best)
-			if (name == "slices.Min" && c < 0) || (name == "slices.Max" && c > 0) {
-				best = e
-			}
+			best = pickValue(strings.ToLower(strings.TrimPrefix(name, "slices.")), best, e)
 		}
 		return best
 	}
@@ -924,9 +924,11 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 }
 
 // ErrorIs is errors.Is on two values.
-func ErrorIs(err, target Value) bool {
+func ErrorIs(err, target Value) bool { return identity(nil).errorIs(err, target) }
+
+func (id identity) errorIs(err, target Value) bool {
 	for cur := err; !isNilValue(cur); {
-		if equalValues(cur, target) {
+		if id.equal(cur, target) {
 			return true
 		}
 		e, ok := cur.(*ErrorObj)

@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"cmp"
 	"fmt"
 	"go/ast"
 	"go/types"
@@ -116,6 +117,19 @@ func (m *MapObj) put(k, v Value) {
 	}
 	m.added++
 	m.Entries[key] = &MapEntry{Key: k, Val: v, seq: m.added}
+}
+
+// find returns the entry of a key, or nil.
+func (id identity) find(m *MapObj, k Value) *MapEntry {
+	if e := m.Entries[keyString(k)]; e != nil || id == nil || !holdsPointer(k) {
+		return e
+	}
+	for _, e := range m.Entries { // the map and the key may be of two states
+		if id.equal(e.Key, k) {
+			return e
+		}
+	}
+	return nil
 }
 
 // SortedEntries returns the entries of a map ordered by key. Keys that hold
@@ -298,13 +312,7 @@ func compareValues(a, b Value) int {
 		}
 	case float64:
 		if bv, ok := b.(float64); ok {
-			switch {
-			case a < bv:
-				return -1
-			case a > bv:
-				return 1
-			}
-			return 0
+			return cmp.Compare(a, bv) // a NaN is below every number, as slices.Sort has it
 		}
 	case string:
 		if bv, ok := b.(string); ok {
@@ -342,8 +350,47 @@ func compareValues(a, b Value) int {
 	return strings.Compare(keyString(a), keyString(b))
 }
 
-// equalValues is Go's == on two values of one type.
-func equalValues(a, b Value) bool {
+// identity maps the objects of the state before a step to the same objects
+// after it. Stepping copies the state, so a rule that compares a pointer
+// with tla.Old's compares two copies of one object.
+type identity map[any]any
+
+// same reports whether two objects are one, in the state before the step or
+// after it.
+func (id identity) same(a, b any) bool {
+	if a == b {
+		return true
+	}
+	if x, ok := id[a]; ok {
+		a = x
+	}
+	if x, ok := id[b]; ok {
+		b = x
+	}
+	return a == b
+}
+
+// pickValue is the builtin min or max of two values.
+func pickValue(name string, a, b Value) Value {
+	if x, ok := a.(float64); ok {
+		if y, ok := b.(float64); ok { // Go's own, for NaN and -0
+			if name == "min" {
+				return min(x, y)
+			}
+			return max(x, y)
+		}
+	}
+	if c := compareValues(b, a); name == "min" && c < 0 || name == "max" && c > 0 {
+		return b
+	}
+	return a
+}
+
+// equalValues is Go's == on two values of one state and one type.
+func equalValues(a, b Value) bool { return identity(nil).equal(a, b) }
+
+// equal is Go's == on two values of one type.
+func (id identity) equal(a, b Value) bool {
 	switch av := a.(type) {
 	case *StructVal:
 		bv, ok := b.(*StructVal)
@@ -351,7 +398,7 @@ func equalValues(a, b Value) bool {
 			return false
 		}
 		for i := range av.Fields {
-			if !equalValues(av.Fields[i], bv.Fields[i]) {
+			if !id.equal(av.Fields[i], bv.Fields[i]) {
 				return false
 			}
 		}
@@ -362,7 +409,7 @@ func equalValues(a, b Value) bool {
 			return false
 		}
 		for i := range av.Elems {
-			if !equalValues(av.Elems[i], bv.Elems[i]) {
+			if !id.equal(av.Elems[i], bv.Elems[i]) {
 				return false
 			}
 		}
@@ -373,27 +420,27 @@ func equalValues(a, b Value) bool {
 		return isNilValue(b) && av == nil
 	case PtrVal:
 		if bv, ok := b.(PtrVal); ok {
-			return av.Target == bv.Target
+			return id.same(av.Target, bv.Target)
 		}
 		return isNilValue(b) && av.Target == nil
 	case Nil:
 		return isNilValue(b)
 	case *ErrorObj:
 		bv, ok := b.(*ErrorObj)
-		return ok && av == bv
+		return ok && id.same(av, bv)
 	case *ChanObj:
 		if bv, ok := b.(*ChanObj); ok {
-			return av == bv
+			return id.same(av, bv)
 		}
 		return isNilValue(b) && av == nil
 	case SyncPtr:
 		if bv, ok := b.(SyncPtr); ok {
-			return av.Obj == bv.Obj
+			return id.same(av.Obj, bv.Obj)
 		}
 		return isNilValue(b) && av.Obj == nil
 	case TimerVal:
 		if bv, ok := b.(TimerVal); ok {
-			return av.Ch == bv.Ch
+			return id.same(av.Ch, bv.Ch)
 		}
 		return isNilValue(b) && av.Ch == nil
 	}

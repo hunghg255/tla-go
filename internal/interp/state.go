@@ -741,12 +741,18 @@ func (c *cloner) task(t *Task) *Task {
 
 // Clone deep-copies a state, keeping which names share an object.
 func Clone(s *State) *State {
+	out, _ := clone(s)
+	return out
+}
+
+// clone also says which object of s became which.
+func clone(s *State) (*State, identity) {
 	c := &cloner{memo: map[any]any{}}
 	out := &State{Globals: c.values(s.Globals), Calls: append([]int(nil), s.Calls...), Clock: s.Clock}
 	for _, t := range s.Tasks {
 		out.Tasks = append(out.Tasks, c.task(t))
 	}
-	return out
+	return out, c.memo
 }
 
 // TaskLabel names a task in a trace, e.g. Buy(2) [task 1].

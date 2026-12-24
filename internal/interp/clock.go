@@ -69,13 +69,13 @@ func (in *Interp) passTime(s *State) (step *Step, err error) {
 		return nil, ErrNotEnabled
 	}
 	defer catch(&err)
-	next := Clone(s)
+	next, same := clone(s)
 	next.Clock++
 	in.globals, in.cur, in.old, in.steps, in.once = next.Globals, next, nil, 0, nil
 	in.clock = next.Clock
 	in.fireTimers(in.now())
 	label := "time passes to " + FormatTime(in.Now(next))
-	return &Step{Next: next, Label: label, Key: "time passes", Action: -1, Call: &Call{Tick: true}}, nil
+	return &Step{Next: next, same: same, Label: label, Key: "time passes", Action: -1, Call: &Call{Tick: true}}, nil
 }
 
 // sleepUntil reads a call of time.Sleep: the time the task may go on at,

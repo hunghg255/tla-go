@@ -192,6 +192,11 @@ State 5: <Reset()>
   count = 0
 ```
 
+Con trỏ, channel và error giữ nguyên danh tính qua bước:
+`tla.Old(leader) == leader` đúng khi `leader` vẫn trỏ tới cùng một đối tượng, kể
+cả khi các trường của nó đã đổi. `tla.Old(leader).Term` là giá trị của trường đó
+trước bước.
+
 Bước cuối cùng là bước phá vỡ quy tắc. Trong model có `tla.Yield`, một bước là
 một đoạn của lời gọi nằm giữa hai lần yield.
 

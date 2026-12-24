@@ -247,6 +247,7 @@ type Step struct {
 	Action int            // the action the step belongs to; -1 for time passing and goroutines init started
 	Fair   model.Fairness // the fairness of the step: its action's or its goroutine's
 	Call   *Call
+	same   identity // which objects of the state before are which of Next
 }
 
 // Call says what a step did: started an action call, or resumed a task.
@@ -300,7 +301,7 @@ func (in *Interp) ResumeWith(s *State, i int, choices []int) (*Step, error) {
 
 func (in *Interp) start(s *State, action int, args []Value) (step *Step, err error) {
 	defer catch(&err)
-	next := Clone(s)
+	next, same := clone(s)
 	in.globals = next.Globals
 	in.cur = next
 	in.old = nil
@@ -324,13 +325,13 @@ func (in *Interp) start(s *State, action int, args []Value) (step *Step, err err
 	}
 	fair := a.Fairness
 	if st == statusDone {
-		return &Step{Next: next, Label: label, Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args}}, nil
+		return &Step{Next: next, same: same, Label: label, Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args}}, nil
 	}
 	if t.ID == 0 { // a call that blocked on a channel has its number already
 		t.ID = lowestFreeID(next.Tasks)
 	}
 	next.Tasks = append(next.Tasks, t)
-	return &Step{Next: next, Label: in.TaskLabel(t), Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args, TaskID: t.ID}}, nil
+	return &Step{Next: next, same: same, Label: in.TaskLabel(t), Key: label, Action: action, Fair: fair, Call: &Call{Action: action, Args: args, TaskID: t.ID}}, nil
 }
 
 func (in *Interp) resume(s *State, i int) (step *Step, err error) {
@@ -351,7 +352,7 @@ func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 		}()
 	}
 	defer catch(&err)
-	next := Clone(s)
+	next, same := clone(s)
 	t := next.Tasks[i]
 	t.Waiting = nil
 	t.Until = time.Time{}
@@ -377,7 +378,7 @@ func (in *Interp) resume(s *State, i int) (step *Step, err error) {
 			}
 		}
 	}
-	return &Step{Next: next, Label: label, Key: key, Action: t.Action, Fair: t.Fair,
+	return &Step{Next: next, same: same, Label: label, Key: key, Action: t.Action, Fair: t.Fair,
 		Call: &Call{Action: t.Action, Args: t.Args, TaskID: t.ID, Resume: true}}, nil
 }
 
