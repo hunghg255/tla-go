@@ -106,6 +106,7 @@ type Checker struct {
 
 	generated int
 	initCount int
+	changes   []bool            // by action: whether a step of its calls changed the state
 	rank      func(int32) int32 // liveness: how far a state is from the start
 
 	pendingCall *interp.Call // the call of the step being added
@@ -263,7 +264,21 @@ func (c *Checker) Run() *Result {
 	return res
 }
 
+// NothingToCheck says why a check of m could not fail, or "" if it could: a
+// model with no actions and no rules, such as one whose functions are not
+// exported, must not pass.
+func NothingToCheck(m *model.Model, opts Options) string {
+	if len(m.Actions)+len(m.Invariants)+len(m.StepRules)+len(m.Properties) > 0 || opts.CheckDeadlock {
+		return ""
+	}
+	return m.Name + ": nothing to check: no actions and no rules. An action is an exported function with no results, a rule an exported function that takes nothing and returns a bool; methods are not called on their own."
+}
+
 func (c *Checker) run() *Result {
+	if why := NothingToCheck(c.m, c.opts); why != "" {
+		return c.result(Unsupported, "", why, nil)
+	}
+	c.changes = make([]bool, len(c.m.Actions))
 	inits, err := c.in.InitStates()
 	if err != nil {
 		var unsupported *interp.Unsupported
@@ -320,6 +335,9 @@ func (c *Checker) run() *Result {
 			}
 			if c.fingerprint(step.Next) == sfp {
 				return nil // a call that changes nothing is not a step
+			}
+			if curAction >= 0 {
+				c.changes[curAction] = true
 			}
 			c.pendingCall = step.Call
 			defer func() { c.pendingCall = nil }()
@@ -427,6 +445,11 @@ func (c *Checker) run() *Result {
 	res := c.checkProperties()
 	if res == nil {
 		res = c.result(Pass, "", "Model checking completed. No error has been found.", nil)
+		for a, changed := range c.changes {
+			if !changed {
+				res.Notes = append(res.Notes, fmt.Sprintf("Warning: %s never changed the state; check that some call of it can.", c.m.Actions[a].Name))
+			}
+		}
 	}
 	return res
 }

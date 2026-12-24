@@ -64,7 +64,7 @@ Options:
   -h, --help          show this help
 
 Exit codes: 0 no rule broke, 1 bad command line, 2 stopped at --max-states,
-3 the model uses Go tla-go cannot run, 4 TLC and the native engine (or the
+3 the model uses Go tla-go cannot run or has nothing to check, 4 TLC and the native engine (or the
 compiled code, on replay) disagree,
 5 TLC could not run, 11 deadlock, 12 a rule broke or the code crashed,
 13 a property about the future broke.

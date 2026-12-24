@@ -112,12 +112,15 @@ TLC là bản v1.8.0 (`tla2tools.jar`, có kiểm SHA-256) và cần Java 11 tr�
 | 0 | Không quy tắc nào bị phá |
 | 1 | Dòng lệnh sai, hoặc một tuỳ chọn TLC không áp dụng cho model Go |
 | 2 | Dừng ở `--max-states`; tìm chưa hết |
-| 3 | Model dùng phần Go mà tla-go không chạy được (hoặc không dịch được, với `--engine tlc`) |
+| 3 | Model dùng phần Go mà tla-go không chạy được (hoặc không dịch được, với `--engine tlc`), hoặc không có gì để kiểm: không có action và quy tắc nào |
 | 4 | Kết luận của TLC khác engine gốc, hoặc code đã biên dịch không đi theo trace: bug của tla-go |
 | 5 | Không chạy được TLC (thiếu Java, thiếu jar) |
 | 11 | Gặp deadlock (`--check-deadlock`) |
 | 12 | Một quy tắc hay quy tắc `//tla:always` bị phá, hoặc một lời gọi crash (lỗi runtime của Go; mọi panic với `--strict-panics`) |
 | 13 | Một tính chất về tương lai bị phá |
+
+Khi phép kiểm qua, mỗi action chưa từng đổi trạng thái được nêu tên trong một
+dòng `Warning:`. Exit code vẫn là 0.
 
 Spec TLA+ thoát với mã của chính TLC (10 assumption, 11 deadlock, 12 safety, 13
 liveness, 14 `Assert`, 75-77 lỗi tính toán, 150-151 lỗi cú pháp, 255 khác).

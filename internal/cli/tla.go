@@ -42,7 +42,7 @@ func checkWithTLA(o *options, m *model.Model, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	if o.engine != "tlc" {
+	if o.engine != "tlc" || check.NothingToCheck(m, o.check) != "" {
 		return checkNative(o, m, stdout)
 	}
 	if o.check.StrictPanics {
