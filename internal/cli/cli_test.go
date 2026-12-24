@@ -206,3 +206,21 @@ func TestReplaySchedule(t *testing.T) {
 		t.Errorf("a call outside the domain: exit %d, want 12:\n%s", code, out)
 	}
 }
+
+// A model with nothing to run and nothing to break must not pass, with
+// either engine; an action that never did anything is named.
+func TestNothingChecked(t *testing.T) {
+	empty := filepath.Join("..", "..", "testdata", "models", "nothing_to_check.go")
+	for _, args := range [][]string{{empty}, {"--engine", "tlc", "--no-cross-check", empty}} {
+		if out, code := run(args...); code != 3 || !strings.Contains(out, "nothing_to_check.go: nothing to check") {
+			t.Errorf("%v: exit %d, want 3\n%s", args, code, out)
+		}
+	}
+	if out, code := run("--check-deadlock", empty); code != 11 {
+		t.Errorf("--check-deadlock: exit %d, want 11\n%s", code, out)
+	}
+	out, code := run(filepath.Join("..", "..", "testdata", "models", "never_changes.go"))
+	if code != 0 || !strings.Contains(out, "Warning: Close never changed the state") || strings.Contains(out, "Warning: Open") {
+		t.Errorf("exit %d, want 0 and a warning about Close only\n%s", code, out)
+	}
+}

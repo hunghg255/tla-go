@@ -42,6 +42,11 @@ Semantics to know:
 - **Maps are iterated in key order**, not at random. A bug that needs
   Go's random map order is not found; sort the keys in the code if the
   order matters.
+- **Pointers and errors as map keys** are told apart by identity, as in Go,
+  on their own or inside a struct. They have no order, so `range` goes by
+  what they point to, then by when they were added. tla-go stops with
+  `unsupported` at a NaN key, and at keys that hold a channel, a timer, a
+  lock or an interface other than `error`.
 - **Integers wrap** at their type's size, as in Go. Integer division by
   zero is a runtime error.
 - **Closures capture variables, not values**, as in Go: a closure and the

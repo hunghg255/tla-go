@@ -154,6 +154,10 @@ type encoder struct {
 	slices map[*ArrayObj][]sliceKey // the slices written, by their array
 }
 
+func newEncoder(nodes map[ast.Node]int) *encoder {
+	return &encoder{slices: map[*ArrayObj][]sliceKey{}, ids: map[any]int{}, nodes: nodes, buf: make([]byte, 0, 64)}
+}
+
 func (e *encoder) byte(b byte) { e.buf = append(e.buf, b) }
 func (e *encoder) int(n int64) { e.buf = binary.AppendVarint(e.buf, n) }
 func (e *encoder) str(s string) {
@@ -491,7 +495,7 @@ func (e *encoder) task(t *Task) {
 
 // Encode returns the canonical bytes of a state.
 func (in *Interp) Encode(s *State) []byte {
-	e := &encoder{slices: map[*ArrayObj][]sliceKey{}, ids: map[any]int{}, nodes: in.m.NodeIDs, buf: make([]byte, 0, 64)}
+	e := newEncoder(in.m.NodeIDs)
 	for _, g := range s.Globals {
 		e.value(g)
 	}
@@ -508,7 +512,7 @@ func (in *Interp) Encode(s *State) []byte {
 
 // EncodeGlobals encodes only the variables, for comparing what changed.
 func (in *Interp) EncodeGlobals(s *State) []byte {
-	e := &encoder{slices: map[*ArrayObj][]sliceKey{}, ids: map[any]int{}, nodes: in.m.NodeIDs}
+	e := newEncoder(in.m.NodeIDs)
 	for _, g := range s.Globals {
 		e.value(g)
 	}
@@ -560,10 +564,14 @@ func (c *cloner) value(v Value) Value {
 		if done, ok := c.memo[v]; ok {
 			return done.(*MapObj)
 		}
-		out := &MapObj{Entries: make(map[string]*MapEntry, len(v.Entries))}
+		out := &MapObj{Entries: make(map[string]*MapEntry, len(v.Entries)), added: v.added}
 		c.memo[v] = out
 		for k, en := range v.Entries {
-			out.Entries[k] = &MapEntry{Key: c.value(en.Key), Val: c.value(en.Val)}
+			key := c.value(en.Key)
+			if holdsPointer(key) {
+				k = keyString(key) // the clone of a pointer is another address
+			}
+			out.Entries[k] = &MapEntry{Key: key, Val: c.value(en.Val), seq: en.seq}
 		}
 		return out
 	case *StructVal:

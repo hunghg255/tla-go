@@ -70,6 +70,8 @@ lộ trình, mục giá trị nhất đứng đầu mỗi phần.
 - [x] `//tla:always` với `tla.Old` (`@tla.always` của tla-py, `@always` của tla-ts)
 - [x] `//tla:eventually`, `always_eventually`, `eventually_always`, `leads_to`
 - [x] Fairness: `//tla:fair`, `//tla:strong_fair`, cho từng bộ tham số
+- [x] Model không có action và quy tắc nào bị từ chối, và action chưa từng đổi trạng
+      thái được nêu tên (như tla-py)
 - [x] Constraint trạng thái, theo ngữ nghĩa của TLC (trạng thái bị cắt vẫn được kiểm
       nhưng không được giữ hay khám phá tiếp)
 

@@ -77,6 +77,8 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] `//tla:eventually`, `always_eventually`, `eventually_always`,
       `leads_to`
 - [x] Fairness: `//tla:fair`, `//tla:strong_fair`, per argument list
+- [x] A model with no action and no rule is refused, and an action that never
+      changed the state is named (as in tla-py)
 - [x] State constraints, with TLC's semantics (a cut state is checked but
       neither kept nor explored)
 

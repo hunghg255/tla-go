@@ -113,12 +113,15 @@ the replay needs the `go` command.
 | 0 | No rule broke |
 | 1 | The command line is wrong, or a TLC option doesn't apply to a Go model |
 | 2 | Stopped at `--max-states`; the search is incomplete |
-| 3 | The model uses Go tla-go can't run (or, with `--engine tlc`, can't translate) |
+| 3 | The model uses Go tla-go can't run (or, with `--engine tlc`, can't translate), or has nothing to check: no action and no rule |
 | 4 | TLC's verdict disagrees with the native engine, or the compiled code doesn't follow a trace: a bug in tla-go |
 | 5 | TLC couldn't run (no Java, no jar) |
 | 11 | A deadlock was reached (`--check-deadlock`) |
 | 12 | A rule or a `//tla:always` rule broke, or a call crashed (a Go runtime error; any panic with `--strict-panics`) |
 | 13 | A property about the future broke |
+
+When a check passes, a `Warning:` line names each action that never changed
+the state. The exit code stays 0.
 
 A TLA+ spec exits with TLC's own code (10 assumption, 11 deadlock, 12
 safety, 13 liveness, 14 `Assert`, 75-77 evaluation errors, 150-151 parse

@@ -491,7 +491,16 @@ func (in *Interp) binary(e *ast.BinaryExpr, sc *Scope) Value {
 	}
 	x := in.eval(e.X, sc)
 	y := in.eval(e.Y, sc)
-	return in.binop(e, e.Op, x, y, in.typeOf(e.X), in.typeOf(e))
+	xt, yt := in.typeOf(e.X), in.typeOf(e.Y)
+	if (e.Op == token.EQL || e.Op == token.NEQ) && (holdsInterface(xt) || holdsInterface(yt)) {
+		// tla-go does not keep the type of the value an interface holds
+		_, xNil := x.(Nil)
+		_, yNil := y.(Nil)
+		if !xNil && !yNil || isNilValue(x) != xNil || isNilValue(y) != yNil {
+			in.unsupported(e, "comparing interface values other than errors")
+		}
+	}
+	return in.binop(e, e.Op, x, y, xt, in.typeOf(e))
 }
 
 // binop applies op to two values; xt is the operands' type and rt the result's.
@@ -706,7 +715,8 @@ func (in *Interp) compositeLit(e *ast.CompositeLit, t types.Type, sc *Scope) Val
 		for _, elt := range e.Elts {
 			kv := elt.(*ast.KeyValueExpr)
 			k := elemValue(kv.Key, u.Key())
-			m.Entries[keyString(k)] = &MapEntry{Key: k, Val: elemValue(kv.Value, u.Elem())}
+			in.checkNaNKey(k, kv.Key)
+			m.put(k, elemValue(kv.Value, u.Elem()))
 		}
 		return m
 	}
@@ -906,11 +916,11 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 				if xv == nil {
 					in.runtimeErr(e, "assignment to entry in nil map")
 				}
-				key := keyString(k)
-				if entry, ok := xv.Entries[key]; ok {
+				in.checkNaNKey(k, e.Index)
+				if entry, ok := xv.Entries[keyString(k)]; ok {
 					in.setSlot(e, &entry.Val, v)
 				} else {
-					xv.Entries[key] = &MapEntry{Key: k, Val: copyValue(v)}
+					xv.put(k, copyValue(v))
 				}
 			}
 		case SliceVal:
@@ -1016,13 +1026,64 @@ func isTimerPtr(t types.Type) bool {
 	return named.Obj().Name() == "Timer" || named.Obj().Name() == "Ticker"
 }
 
-// checkMapKey refuses map keys tla-go cannot order the same way in every
-// state: channels and timers are compared by identity.
+// checkMapKey refuses map keys keyString cannot tell apart as Go does.
 func (in *Interp) checkMapKey(key types.Type, at ast.Node) {
+	if holdsInterface(key) {
+		in.unsupported(at, "map keys that are or hold an interface other than error")
+	}
+	if isTimePkgTime(key) {
+		return
+	}
 	if _, ok := key.Underlying().(*types.Chan); ok || isTimerPtr(key) {
 		in.unsupported(at, "channels and timers as map keys")
 	}
 	if isSyncPtr(key) || holdsSync(key) {
 		in.unsupported(at, "map keys that hold or point to a sync.Mutex, RWMutex or WaitGroup")
 	}
+	switch u := key.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			in.checkMapKey(u.Field(i).Type(), at)
+		}
+	case *types.Array:
+		in.checkMapKey(u.Elem(), at)
+	}
+}
+
+// checkNaNKey refuses to add a NaN to a map: it equals no key, itself
+// included, so each one Go adds is a new entry that no lookup finds.
+func (in *Interp) checkNaNKey(k Value, at ast.Node) {
+	if holdsNaN(k) {
+		in.unsupported(at, "NaN as a map key")
+	}
+}
+
+func isErrorType(t types.Type) bool {
+	return types.Identical(t.Underlying(), types.Universe.Lookup("error").Type().Underlying())
+}
+
+func isTimePkgTime(t types.Type) bool {
+	n, ok := t.(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "time" && n.Obj().Name() == "Time"
+}
+
+// holdsInterface reports whether a value of type t is, or has inside it, an
+// interface other than error.
+func holdsInterface(t types.Type) bool {
+	if t == nil || t == types.Typ[types.UntypedNil] || isErrorType(t) || isTimePkgTime(t) {
+		return false
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Interface:
+		return true
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if holdsInterface(u.Field(i).Type()) {
+				return true
+			}
+		}
+	case *types.Array:
+		return holdsInterface(u.Elem())
+	}
+	return false
 }

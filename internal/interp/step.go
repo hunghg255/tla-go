@@ -97,7 +97,7 @@ func (in *Interp) Domain(t types.Type, at ast.Node) []Value {
 		build = func(start int, entries []*MapEntry) {
 			mo := newMap()
 			for _, e := range entries {
-				mo.Entries[keyString(e.Key)] = e
+				mo.put(e.Key, e.Val)
 			}
 			out = append(out, mo)
 			if len(entries) == in.opts.MaxLen {

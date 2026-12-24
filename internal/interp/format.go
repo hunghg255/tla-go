@@ -366,6 +366,13 @@ func (g *goValues) fill(out reflect.Value, v Value, t types.Type, methods bool) 
 		if out.Type().Key() == reflectMethod && basicInfo(mt.Key()) == 0 {
 			g.in.unsupported(g.at, "printing a map whose keys have a String method and are not numbers or strings")
 		}
+		if len(v.Entries) > 1 {
+			for _, e := range v.Entries {
+				if holdsPointer(e.Key) {
+					g.in.unsupported(g.at, "printing a map whose keys hold pointers or errors: fmt orders them by address")
+				}
+			}
+		}
 		out.Set(reflect.MakeMap(out.Type()))
 		for _, e := range v.Entries {
 			k, x := reflect.New(out.Type().Key()).Elem(), reflect.New(out.Type().Elem()).Elem()

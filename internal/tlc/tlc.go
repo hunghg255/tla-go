@@ -18,11 +18,13 @@ import (
 	"strings"
 )
 
-// The pinned TLC release, the same one tla-py pins.
+// The pinned TLC release, the same one tla-py pins. It comes from tla-py's
+// copy: the TLA+ project rebuilds v1.8.0 in place, so the file it serves
+// under that name stops matching the checksum.
 const (
 	Version = "v1.8.0"
 	SHA256  = "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
-	URL     = "https://github.com/tlaplus/tlaplus/releases/download/" + Version + "/tla2tools.jar"
+	URL     = "https://github.com/theexperiencecompany/tla-py/releases/download/tla2tools-7c00e6c/tla2tools.jar"
 )
 
 // ErrNoJava means TLC cannot run.
@@ -69,7 +71,7 @@ func FindJar() (string, error) {
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != SHA256 {
-		return "", fmt.Errorf("downloading TLC: checksum mismatch")
+		return "", fmt.Errorf("downloading TLC: %s does not have the expected SHA-256; set TLA2TOOLS_JAR to a tla2tools.jar of your own", URL)
 	}
 	// A name of its own: another tla-go may be downloading the jar too.
 	tmp, err := os.CreateTemp(filepath.Dir(jar), "tla2tools-*.part")
