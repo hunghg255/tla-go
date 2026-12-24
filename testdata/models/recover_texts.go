@@ -181,7 +181,6 @@ func Run() {
 	try("mk2", func() { _ = make([]int, five, z) })
 	try("rep", func() { _ = strings.Repeat("a", neg) })
 	try("max", func() { _ = slices.Max([]int{}) })
-	try("pnil", func() { panic(nil) })
 	try("pe", func() { panic(errBase) })
 	try("pE", func() { panic(E{"x"}) })
 	try("pint", func() { panic(int8(3)) })

@@ -269,7 +269,7 @@ func isStringOperand(x Value) bool {
 		return basicInfo(x.T.Type)&types.IsString != 0
 	case *ErrorObj:
 		return x != nil && x.Runtime && !strings.Contains(x.Msg, "out of range [") &&
-			!strings.HasPrefix(x.Msg, "interface conversion") && !strings.HasPrefix(x.Msg, "panic called")
+			!strings.HasPrefix(x.Msg, "interface conversion")
 	}
 	return false
 }

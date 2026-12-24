@@ -77,7 +77,8 @@ Semantics to know:
   with Go's own text (`runtime error: index out of range [5] with length
   3`). Nothing recovers a fatal error (an unlock of an unlocked mutex) or
   `tla.Assume`. tla-go stops with `unsupported` where the text is not
-  certain, and at the runtime's own types (`*runtime.TypeAssertionError`).
+  certain (that of `panic(nil)` depends on the version of Go), and at the
+  runtime's own types (`*runtime.TypeAssertionError`).
 - **Sorting with a function is Go's own sort.** `slices.SortFunc`,
   `sort.Slice` and their stable forms run the standard library's code, so
   equal elements end in the same order, and the function is called as

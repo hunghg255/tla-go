@@ -74,7 +74,8 @@ Những điểm ngữ nghĩa cần biết:
   trước khi panic được giữ lại. Lỗi runtime được recover thành một `error` với
   đúng nội dung của Go (`runtime error: index out of range [5] with length 3`).
   Không gì recover được lỗi fatal (unlock một mutex chưa khoá) hay `tla.Assume`.
-  tla-go dừng với `unsupported` ở chỗ nội dung không chắc chắn, và ở các kiểu
+  tla-go dừng với `unsupported` ở chỗ nội dung không chắc chắn (nội dung của
+  `panic(nil)` tuỳ phiên bản Go), và ở các kiểu
   riêng của runtime (`*runtime.TypeAssertionError`).
 - **Sắp xếp bằng hàm so sánh dùng chính sort của Go.** `slices.SortFunc`,
   `sort.Slice` và các dạng stable chạy code của thư viện chuẩn, nên các phần tử

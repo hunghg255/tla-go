@@ -866,7 +866,7 @@ func (g *fuzzer) stmt(b *strings.Builder) {
 		g.block(b, 1+g.r.Intn(3))
 		if g.one(2) {
 			w("%s", g.pick("gq.A++", "gmn[\"a\"]++", "gsl[len(gsl)]++", "gsl = gsl[2:gi&1]", "gi /= gi&0", "gi = ga.(Has[int]).Get()", "gsu = ga.(Summer)",
-				"gma[any(gsl)]++", "panic(gerr)", "panic(gs)", "panic(errBase)", "panic(ErrK{gk})", "gsl = make([]int, gj)", "gi = gfn(1)", "gst = *gq", "gs = gs[gi:]", "_ = gsl[gi:gj:4]"))
+				"gma[any(gsl)]++", "if gerr != nil { panic(gerr) }", "panic(gs)", "panic(errBase)", "panic(ErrK{gk})", "gsl = make([]int, gj)", "gi = gfn(1)", "gst = *gq", "gs = gs[gi:]", "_ = gsl[gi:gj:4]"))
 		}
 		w("}()")
 		n := g.n

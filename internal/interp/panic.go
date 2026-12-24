@@ -123,7 +123,7 @@ func (in *Interp) recover() Value {
 	switch e := p.err.(type) {
 	case *Refusal:
 		if isNilValue(e.Value) {
-			return &ErrorObj{Msg: "panic called with nil argument", Runtime: true}
+			panic(&Unsupported{e.Pos, "recovering a panic(nil), whose text depends on the version of Go"})
 		}
 		return e.Value
 	case *RuntimeError:
