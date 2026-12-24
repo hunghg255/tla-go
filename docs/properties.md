@@ -192,6 +192,11 @@ State 5: <Reset()>
   count = 0
 ```
 
+A pointer, channel or error keeps its identity across the step:
+`tla.Old(leader) == leader` holds when `leader` points to the same object,
+even if its fields changed. `tla.Old(leader).Term` is the field's value
+before the step.
+
 The last step is the one that broke the rule. In a model with
 `tla.Yield`, a step is one stretch of a call between yields.
 

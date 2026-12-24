@@ -2,6 +2,8 @@
 // tlc: skip (unsigned 64-bit and floating-point numbers are not translated to TLA+)
 package m
 
+import "slices"
+
 // Unsigned 64-bit numbers above the largest int64, and float32.
 
 var big uint64 = 1<<64 - 1
@@ -33,6 +35,16 @@ func Run() {
 	keys := map[float64]int{-zero: 1}
 	keys[0]++
 	is(len(keys) == 1, "-0 and 0 are one key")
+
+	minus := -zero // -0: only the sign of a constant 0 is lost
+	is(1/max(minus, zero) > 0 && 1/max(zero, minus) > 0, "the largest of -0 and 0")
+	is(1/min(minus, zero) < 0 && 1/slices.Min([]float64{zero, minus}) < 0, "the smallest")
+	nan := zero / zero
+	top := slices.Max([]float64{1, nan})
+	is(max(1, nan) != max(1, nan) && min(nan, 1) != min(nan, 1) && top != top, "NaN wins")
+	fs := []float64{2, nan, 1}
+	slices.Sort(fs)
+	is(fs[0] != fs[0] && fs[1] == 1 && fs[2] == 2, "and sorts first")
 }
 
 func Right() bool { return bad == "" }

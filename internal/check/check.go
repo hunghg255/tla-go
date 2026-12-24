@@ -155,7 +155,7 @@ func (c *Checker) result(kind Kind, name, msg string, trace []TraceStep) *Result
 func (c *Checker) checkRules(i int32) *Result {
 	s := c.states[i]
 	for _, r := range c.m.Invariants {
-		v, err := c.in.CallRule(r.Decl, s, nil)
+		v, err := c.in.CallRule(r.Decl, s)
 		if res := c.ruleError(err, r.Name, i, ""); res != nil {
 			return res
 		}
@@ -195,7 +195,7 @@ func (c *Checker) traceTo(s *interp.State, parent int32, label string) []TraceSt
 // constraintsHoldIn evaluates the //tla:constraint functions in a state.
 func (c *Checker) constraintsHoldIn(s *interp.State, parent int32, label string) (bool, *Result) {
 	for _, r := range c.m.Constraints {
-		v, err := c.in.CallRule(r.Decl, s, nil)
+		v, err := c.in.CallRule(r.Decl, s)
 		if err != nil {
 			res := c.ruleError(err, r.Name, 0, "")
 			if res.Kind != Unsupported {
@@ -213,7 +213,7 @@ func (c *Checker) constraintsHoldIn(s *interp.State, parent int32, label string)
 // checkRulesIn checks the invariants in a state the constraint rejected.
 func (c *Checker) checkRulesIn(s *interp.State, parent int32, label string) *Result {
 	for _, r := range c.m.Invariants {
-		v, err := c.in.CallRule(r.Decl, s, nil)
+		v, err := c.in.CallRule(r.Decl, s)
 		if err != nil {
 			res := c.ruleError(err, r.Name, 0, "")
 			if res.Kind != Unsupported {
@@ -344,7 +344,7 @@ func (c *Checker) run() *Result {
 			c.generated++
 			enabled++
 			for _, r := range c.m.StepRules {
-				v, err := c.in.CallRule(r.Decl, step.Next, s)
+				v, err := c.in.CallStepRule(r.Decl, step, s)
 				if err != nil || v == false {
 					tr := append(c.trace(i), TraceStep{Label: step.Label, State: step.Next, Call: step.Call})
 					if err != nil {
