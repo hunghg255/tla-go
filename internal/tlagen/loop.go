@@ -294,7 +294,7 @@ func (g *gen) assignedOutside(loop ast.Stmt, body *ast.BlockStmt, en *env) ([]st
 			return
 		}
 		if _, isAlias := en.lookupAlias(id.Name); isAlias {
-			g.fail(id, "changing a method's receiver inside a loop")
+			g.fail(id, "changing a method's receiver, or a map or slice argument, inside a loop")
 		}
 		obj, ok := g.m.Info.ObjectOf(id).(*types.Var)
 		if !ok {

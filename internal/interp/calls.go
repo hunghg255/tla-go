@@ -52,7 +52,7 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 		case *types.Builtin:
 			return &callable{kind: callBuiltin, name: obj.Name()}
 		case *types.Func:
-			if decl := in.m.Funcs[obj]; decl != nil {
+			if decl := in.m.FuncDecl(obj, in.m.Info.Instances[f].TypeArgs); decl != nil {
 				return &callable{kind: callUser, decl: decl}
 			}
 		case *types.Var:
@@ -69,7 +69,7 @@ func (in *Interp) resolve(call *ast.CallExpr, sc *Scope) *callable {
 				return &callable{kind: callLib, name: path + "." + f.Sel.Name}
 			}
 		}
-		sel := in.m.Info.Selections[f]
+		sel := in.m.Selections[f]
 		if sel != nil && sel.Kind() == types.FieldVal {
 			return in.funcCallable(call, in.eval(f, sc))
 		}
@@ -96,25 +96,42 @@ func (in *Interp) isFuncName(e ast.Expr) bool {
 		return ok
 	case *ast.SelectorExpr:
 		_, ok := in.m.Info.Uses[e.Sel].(*types.Func)
-		return ok && in.m.Info.Selections[e] == nil
+		return ok && in.m.Selections[e] == nil
 	}
 	return false
 }
 
 // receiver evaluates the receiver of x.M: it walks embedded fields, then
 // takes the receiver's address or copies it, as the method wants.
-func (in *Interp) receiver(at ast.Node, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+func (in *Interp) receiver(at ast.Node, f *ast.SelectorExpr, sel model.Selection, sc *Scope) Value {
 	return in.asReceiver(at, in.embedded(at, f, sel, sc), sel.Obj().(*types.Func))
 }
 
 // embedded evaluates x of x.M, or the embedded field of x that has M.
-func (in *Interp) embedded(at ast.Node, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+func (in *Interp) embedded(at ast.Node, f *ast.SelectorExpr, sel model.Selection, sc *Scope) Value {
 	recv := in.eval(f.X, sc)
 	idx := sel.Index()
 	for _, i := range idx[:len(idx)-1] {
 		recv = in.field(at, recv, i)
 	}
 	return recv
+}
+
+// keepPlaces is called before elems is reordered, and what it returns after.
+// A pointer to an element points to its place in the slice, so the structs
+// stay where they are and only what they hold moves.
+func (in *Interp) keepPlaces(at ast.Node, elems []Value) func() {
+	places := append([]Value(nil), elems...)
+	return func() {
+		moved := make([]Value, len(elems))
+		for i, e := range elems {
+			moved[i] = copyValue(e)
+		}
+		copy(elems, places)
+		for i := range elems {
+			in.moveInto(at, &elems[i], moved[i])
+		}
+	}
 }
 
 // asReceiver is the receiver method gets when it is called on recv.
@@ -527,13 +544,13 @@ func hasPointers(t types.Type) bool {
 	return true
 }
 
-func appendValues(s SliceVal, vals []Value, elem types.Type) SliceVal {
+func (in *Interp) appendValues(at ast.Node, s SliceVal, vals []Value, elem types.Type) SliceVal {
 	if len(vals) == 0 {
 		return s
 	}
 	if s.Arr != nil && s.Len+len(vals) <= s.Cap {
 		for i, v := range vals {
-			s.Arr.Elems[s.Off+s.Len+i] = v
+			in.setSlot(at, &s.Arr.Elems[s.Off+s.Len+i], v)
 		}
 		s.Len += len(vals)
 		return s
@@ -541,10 +558,8 @@ func appendValues(s SliceVal, vals []Value, elem types.Type) SliceVal {
 	n := s.Len + len(vals)
 	c := growCap(s.Cap, n, elem)
 	elems := make([]Value, c)
-	copy(elems, s.elems())
-	copy(elems[s.Len:], vals)
-	for i := n; i < c; i++ {
-		elems[i] = nil
+	for i, v := range append(s.elems()[:s.Len:s.Len], vals...) { // structs are copied into the new array
+		elems[i] = copyValue(v)
 	}
 	return SliceVal{Arr: &ArrayObj{Elems: elems}, Len: n, Cap: c}
 }
@@ -585,7 +600,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		if call.Ellipsis.IsValid() {
 			switch more := in.eval(call.Args[1], sc).(type) {
 			case SliceVal:
-				for _, v := range more.elems() {
+				for _, v := range more.elems() { // copies: s may share the array
 					vals = append(vals, copyValue(v))
 				}
 			case string:
@@ -607,7 +622,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		}
 		// fill the zero tail lazily created by growCap
 		et := in.typeOf(call).Underlying().(*types.Slice).Elem()
-		out := appendValues(s, vals, et)
+		out := in.appendValues(call, s, vals, et)
 		if out.Arr == nil {
 			return out // nothing appended to a nil slice
 		}
@@ -641,7 +656,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		case SliceVal:
 			et := in.typeOf(call.Args[0]).Underlying().(*types.Slice).Elem()
 			for i := 0; i < v.Len; i++ {
-				v.Arr.Elems[v.Off+i] = in.Zero(et, call)
+				in.moveInto(call, &v.Arr.Elems[v.Off+i], in.Zero(et, call))
 			}
 		}
 		return Tuple{}
@@ -687,7 +702,9 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		var src []Value
 		switch s := in.eval(call.Args[1], sc).(type) {
 		case SliceVal:
-			src = append([]Value(nil), s.elems()...)
+			for _, e := range s.elems() { // copies: the two may overlap
+				src = append(src, copyValue(e))
+			}
 		case string:
 			for i := 0; i < len(s); i++ {
 				src = append(src, int64(s[i]))
@@ -695,7 +712,7 @@ func (in *Interp) builtin(call *ast.CallExpr, name string, sc *Scope) Value {
 		}
 		n := min(dst.Len, len(src))
 		for i := 0; i < n; i++ {
-			dst.Arr.Elems[dst.Off+i] = copyValue(src[i])
+			in.setSlot(call, &dst.Arr.Elems[dst.Off+i], src[i])
 		}
 		return int64(n)
 	case "min", "max":
@@ -818,6 +835,10 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 			parts = append(parts, e.(string))
 		}
 		return strings.Join(parts, s(1))
+	case "cmp.Compare":
+		return int64(compareValues(a[0], a[1]))
+	case "cmp.Less":
+		return compareValues(a[0], a[1]) < 0
 	case "strconv.Itoa":
 		return strconv.Itoa(int(a[0].(int64)))
 	case "strconv.FormatInt":
@@ -868,6 +889,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		return Tuple{}
 	case "slices.SortFunc", "slices.SortStableFunc":
 		elems := a[0].(SliceVal).elems()
+		defer in.keepPlaces(call, elems)()
 		cmp := func(x, y Value) int {
 			return int(in.callValue(call, a[1], copyValue(x), copyValue(y)).(int64))
 		}
@@ -884,6 +906,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 			in.unsupported(call, "%s on %s", name, Format(a[0]))
 		}
 		elems := sl.elems()
+		defer in.keepPlaces(call, elems)()
 		data := lessSwap{
 			Less: func(i, j int) bool { return in.callValue(call, a[1], int64(i), int64(j)).(bool) },
 			Swap: func(i, j int) { elems[i], elems[j] = elems[j], elems[i] },
@@ -909,6 +932,7 @@ func (in *Interp) library(call *ast.CallExpr, name string, a []Value) Value {
 		return int64(-1)
 	case "slices.Reverse":
 		elems := a[0].(SliceVal).elems()
+		defer in.keepPlaces(call, elems)()
 		for i, j := 0, len(elems)-1; i < j; i, j = i+1, j-1 {
 			elems[i], elems[j] = elems[j], elems[i]
 		}

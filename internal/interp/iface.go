@@ -1,13 +1,12 @@
 package interp
 
 import (
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
-	"sort"
-	"strconv"
 	"strings"
+
+	"github.com/hunghg255/tla-go/internal/model"
 )
 
 // IfaceVal is an interface that holds something: a value and its type. An
@@ -39,96 +38,17 @@ func isInterface(t types.Type) bool {
 func (in *Interp) dynType(t types.Type) *DynType {
 	d := in.dyn[t]
 	if d == nil {
-		var b strings.Builder
-		writeType(&b, t)
-		d = &DynType{Type: t, Key: b.String()}
+		d = &DynType{Type: t, Key: in.m.TypeKey(t)}
 		in.dyn[t] = d
 	}
 	return d
 }
 
-// writeType writes a type so that only identical types look the same:
-// types.TypeString keeps aliases, and prints two local types that have one
-// name alike.
-func writeType(b *strings.Builder, t types.Type) {
-	list := func(open string, n int, at func(int), end string) {
-		b.WriteString(open)
-		for i := 0; i < n; i++ {
-			at(i)
-			b.WriteString(",")
-		}
-		b.WriteString(end)
-	}
-	switch t := types.Unalias(t).(type) {
-	case *types.Basic:
-		b.WriteString(types.Typ[t.Kind()].Name()) // byte is uint8
-	case *types.Named:
-		obj := t.Obj()
-		if obj.Pkg() != nil {
-			b.WriteString(obj.Pkg().Path() + ".")
-		}
-		b.WriteString(obj.Name())
-		if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() {
-			b.WriteString("#" + strconv.Itoa(int(obj.Pos())))
-		}
-		if args := t.TypeArgs(); args.Len() > 0 {
-			list("<", args.Len(), func(i int) { writeType(b, args.At(i)) }, ">")
-		}
-	case *types.Pointer:
-		b.WriteString("*")
-		writeType(b, t.Elem())
-	case *types.Slice:
-		b.WriteString("[]")
-		writeType(b, t.Elem())
-	case *types.Array:
-		fmt.Fprintf(b, "[%d]", t.Len())
-		writeType(b, t.Elem())
-	case *types.Map:
-		b.WriteString("map[")
-		writeType(b, t.Key())
-		b.WriteString("]")
-		writeType(b, t.Elem())
-	case *types.Chan:
-		fmt.Fprintf(b, "chan%d(", t.Dir())
-		writeType(b, t.Elem())
-		b.WriteString(")")
-	case *types.Signature:
-		tuple := func(tup *types.Tuple) {
-			list("(", tup.Len(), func(i int) { writeType(b, tup.At(i).Type()) }, ")")
-		}
-		b.WriteString("func")
-		if t.Variadic() {
-			b.WriteString("...")
-		}
-		tuple(t.Params())
-		tuple(t.Results())
-	case *types.Struct:
-		list("struct{", t.NumFields(), func(i int) {
-			f := t.Field(i)
-			if !f.Exported() && f.Pkg() != nil {
-				b.WriteString(f.Pkg().Path() + ".")
-			}
-			fmt.Fprintf(b, "%s %t %q ", f.Name(), f.Embedded(), t.Tag(i))
-			writeType(b, f.Type())
-		}, "}")
-	case *types.Interface:
-		methods := make([]*types.Func, t.NumMethods())
-		for i := range methods {
-			methods[i] = t.Method(i)
-		}
-		sort.Slice(methods, func(i, j int) bool { return methods[i].Id() < methods[j].Id() })
-		list("interface{", len(methods), func(i int) {
-			b.WriteString(methods[i].Id())
-			writeType(b, methods[i].Type())
-		}, "}")
-	default:
-		b.WriteString(t.String())
-	}
-}
-
-// typeName is how Go's own messages name a type.
-func typeName(t types.Type) string {
-	return strings.ReplaceAll(types.TypeString(t, (*types.Package).Name), "interface{", "interface {")
+// bareName is a type's name without type arguments. The name of a type that
+// a generic function declares has them in it.
+func bareName(named *types.Named) string {
+	name, _, _ := strings.Cut(named.Obj().Name(), "[")
+	return name
 }
 
 // assignTo turns v, an expression's value of type from, into what a place
@@ -238,7 +158,7 @@ func (in *Interp) equal(at ast.Node, x, y Value) bool {
 			if holdsSync(u.t) {
 				in.unsupported(at, "comparing values that hold a sync.Mutex, RWMutex or WaitGroup")
 			}
-			in.runtimeErr(at, "comparing uncomparable type %s", typeName(u.t))
+			in.runtimeErr(at, "comparing uncomparable type %s", model.TypeName(u.t))
 		}
 	}()
 	return in.same.equal(x, y)
@@ -250,7 +170,7 @@ func (in *Interp) checkKey(k Value, at ast.Node) {
 	switch k := k.(type) {
 	case IfaceVal:
 		if !types.Comparable(k.T.Type) {
-			in.runtimeErr(at, "hash of unhashable type %s", typeName(k.T.Type))
+			in.runtimeErr(at, "hash of unhashable type %s", model.TypeName(k.T.Type))
 		}
 		in.checkMapKey(k.T.Type, at)
 		in.checkKey(k.Val, at)
@@ -303,7 +223,7 @@ func (in *Interp) dispatch(at ast.Node, v Value, m *types.Func) *callable {
 
 // method is what calling the method m of a type, not of an interface, runs.
 func (in *Interp) method(at ast.Node, m *types.Func, recv Value) *callable {
-	if decl := in.m.Funcs[m]; decl != nil {
+	if decl := in.m.FuncDecl(m, nil); decl != nil {
 		return &callable{kind: callUser, decl: decl, recv: recv}
 	}
 	t := recvType(m)
@@ -321,11 +241,15 @@ func (in *Interp) method(at ast.Node, m *types.Func, recv Value) *callable {
 }
 
 // methodValue is x.M used as a value.
-func (in *Interp) methodValue(e *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+func (in *Interp) methodValue(e *ast.SelectorExpr, sel model.Selection, sc *Scope) Value {
 	m := sel.Obj().(*types.Func)
 	if !isInterface(recvType(m)) {
-		if decl := in.m.Funcs[m]; decl != nil && decl.Body != nil {
-			return &FuncVal{Decl: decl, Recv: in.receiver(e, e, sel, sc)}
+		if decl := in.m.FuncDecl(m, nil); decl != nil && decl.Body != nil {
+			f := &FuncVal{Decl: decl, Recv: in.receiver(e, e, sel, sc)}
+			if in.m.Wrapped(e) {
+				f.Via = "literal"
+			}
+			return f
 		}
 		in.unsupported(e, "this method used as a value")
 	}
@@ -335,11 +259,15 @@ func (in *Interp) methodValue(e *ast.SelectorExpr, sel *types.Selection, sc *Sco
 	}
 	via := "interface"
 	if named, ok := types.Unalias(sel.Recv()).(*types.Named); ok && isInterface(named) {
-		via = named.Obj().Name()
+		via = bareName(named)
 	} else if named, ok := types.Unalias(recvType(m)).(*types.Named); ok {
-		via = named.Obj().Name()
+		via = bareName(named)
 	}
-	return &FuncVal{Decl: fn.decl, Recv: fn.recv, Via: via + "." + m.Name()}
+	via += "." + m.Name()
+	if in.m.Wrapped(e) {
+		via = "literal"
+	}
+	return &FuncVal{Decl: fn.decl, Recv: fn.recv, Via: via}
 }
 
 // ---- assertions ----
@@ -409,7 +337,7 @@ func (in *Interp) typeAssert(e *ast.TypeAssertExpr, sc *Scope, commaOK bool) Val
 	if commaOK {
 		return Tuple{in.Zero(t, e), false}
 	}
-	static := typeName(in.typeOf(e.X))
+	static := model.TypeName(in.typeOf(e.X))
 	if static == "any" {
 		static = "interface {}"
 	}
@@ -417,16 +345,16 @@ func (in *Interp) typeAssert(e *ast.TypeAssertExpr, sc *Scope, commaOK bool) Val
 	case IfaceVal:
 		if iface, ok := t.Underlying().(*types.Interface); ok {
 			missing, _ := types.MissingMethod(v.T.Type, iface, true)
-			in.runtimeErr(e, "interface conversion: %s is not %s: missing method %s", typeName(v.T.Type), typeName(t), missing.Name())
+			in.runtimeErr(e, "interface conversion: %s is not %s: missing method %s", model.TypeName(v.T.Type), model.TypeName(t), missing.Name())
 		}
-		in.runtimeErr(e, "interface conversion: %s is %s, not %s", static, typeName(v.T.Type), typeName(t))
+		in.runtimeErr(e, "interface conversion: %s is %s, not %s", static, model.TypeName(v.T.Type), model.TypeName(t))
 	case *ErrorObj:
-		in.runtimeErr(e, "interface conversion: %s is an error of the standard library, not %s", static, typeName(t))
+		in.runtimeErr(e, "interface conversion: %s is an error of the standard library, not %s", static, model.TypeName(t))
 	}
 	if isInterface(t) {
 		static = "interface"
 	}
-	in.runtimeErr(e, "interface conversion: %s is nil, not %s", static, typeName(t))
+	in.runtimeErr(e, "interface conversion: %s is nil, not %s", static, model.TypeName(t))
 	return nil
 }
 

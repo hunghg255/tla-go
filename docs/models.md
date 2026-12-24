@@ -171,9 +171,9 @@ each action gets, and why anything is skipped.
 
 See [Go support](go-support.md) for the full list. In short: ints, floats,
 bools, strings, structs, arrays, slices, maps, pointers to structs,
-methods, interfaces, control flow (`if`, `for`, `range`, `switch`, type
+methods, interfaces, generics, control flow (`if`, `for`, `range`, `switch`, type
 switches, labels, `defer`), `errors`, `fmt.Sprintf`/`Errorf` with `%w`, the common
 `strings`, `strconv`, `slices` and `sort` functions, `sync.Mutex`, function
 values and closures, channels, `select`, `go` statements,
 `sync.WaitGroup` and timers ([Channels and goroutines](channels.md)). Not
-yet: `sync.Cond`, `context`, generics, imports of your own packages.
+yet: `sync.Cond`, `context`, imports of your own packages.

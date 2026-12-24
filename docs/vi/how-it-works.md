@@ -78,7 +78,7 @@ TLA_GO_FUZZ=50 TLA_GO_FUZZ_SEED=1000 go test -run Fuzz -timeout 30m ./internal/r
 ```
 
 Các chương trình phủ phần ngôn ngữ tuần tự: số nguyên, số thực, string, struct,
-mảng, slice, map, con trỏ, closure, method, interface, `defer`, vòng lặp, `switch`, `fmt`,
+mảng, slice, map, con trỏ, closure, method, interface, generics, `defer`, vòng lặp, `switch`, `fmt`,
 và lời gọi dừng ở `tla.Yield`. Chúng không phủ channel, goroutine hay package
 sync, vì chính Go cũng không cố định thứ tự của những thứ này.
 

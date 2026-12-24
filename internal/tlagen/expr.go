@@ -136,7 +136,7 @@ func (g *gen) expr(e ast.Expr, en *env) string {
 		}
 		g.fail(e, "the operator %s", e.Op)
 	case *ast.SelectorExpr:
-		sel, ok := g.m.Info.Selections[e]
+		sel, ok := g.m.Selections[e]
 		if !ok || sel.Kind() != types.FieldVal {
 			g.fail(e, "%s", e.Sel.Name)
 		}
@@ -269,21 +269,16 @@ func (g *gen) callExpr(call *ast.CallExpr, en *env) string {
 		}
 		return g.expr(call.Args[0], en)
 	}
+	if decl, _ := g.userFunc(call); decl != nil {
+		return g.helperCall(call, decl, en)
+	}
 	fun := ast.Unparen(call.Fun)
 	switch f := fun.(type) {
 	case *ast.Ident:
-		switch obj := g.m.Info.Uses[f].(type) {
-		case *types.Builtin:
+		if obj, ok := g.m.Info.Uses[f].(*types.Builtin); ok {
 			return g.builtin(call, obj.Name(), en)
-		case *types.Func:
-			if decl := g.m.Funcs[obj]; decl != nil {
-				return g.helperCall(call, decl, en)
-			}
 		}
 	case *ast.SelectorExpr:
-		if decl, recv := g.userFunc(call); decl != nil && recv != nil {
-			return g.helperCall(call, decl, en)
-		}
 		if id, ok := f.X.(*ast.Ident); ok {
 			if pkg, ok := g.m.Info.Uses[id].(*types.PkgName); ok && pkg.Imported().Path() == model.TlaPath && f.Sel.Name == "Old" {
 				if !en.step {
@@ -295,9 +290,6 @@ func (g *gen) callExpr(call *ast.CallExpr, en *env) string {
 			}
 		}
 	case *ast.IndexExpr:
-		if id, ok := f.X.(*ast.Ident); ok {
-			_ = id
-		}
 		if sel, ok := f.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "Old" {
 			if !en.step {
 				g.fail(call, "tla.Old outside a //tla:always rule")
@@ -423,6 +415,9 @@ func (g *gen) helper(decl *ast.FuncDecl) *helper {
 			g.fail(decl, "a method with a pointer receiver used in an expression")
 		}
 		h.name = "M_" + strings.TrimPrefix(types.TypeString(sig.Recv().Type(), func(*types.Package) string { return "" }), "*") + "_" + decl.Name.Name
+	}
+	if g.m.IsInstance(decl) { // one helper for each copy of a generic function
+		h.name = fmt.Sprintf("I%d_%s", len(g.helpers), decl.Name.Name)
 	}
 	g.helpers[decl] = h
 	en := &env{g: g, locals: map[string]string{}, ps: &pathState{}}
@@ -555,14 +550,18 @@ func (g *gen) assignTo(l ast.Expr, value string, en *env, emit func(ast.Expr, *e
 		k := g.expr(l.Index, en)
 		switch g.typeOf(l.X).Underlying().(type) {
 		case *types.Map:
+			g.checkShared(l, en)
 			g.assignTo(l.X, "MapSet("+x+", "+k+", "+value+")", en, emit)
 		case *types.Slice, *types.Array:
+			if _, isSlice := g.typeOf(l.X).Underlying().(*types.Slice); isSlice {
+				g.checkShared(l, en)
+			}
 			g.assignTo(l.X, "["+x+" EXCEPT ![("+k+") + 1] = "+value+"]", en, emit)
 		default:
 			g.fail(l, "assigning into %s", g.typeOf(l.X))
 		}
 	case *ast.SelectorExpr:
-		sel, ok := g.m.Info.Selections[l]
+		sel, ok := g.m.Selections[l]
 		if !ok || sel.Kind() != types.FieldVal || len(sel.Index()) != 1 {
 			g.fail(l, "assigning to %s", l.Sel.Name)
 		}
@@ -574,6 +573,106 @@ func (g *gen) assignTo(l ast.Expr, value string, en *env, emit func(ast.Expr, *e
 	default:
 		g.fail(l, "assigning to %T", l)
 	}
+}
+
+// checkShared refuses a change to what a map or slice holds when the change
+// is made through a local variable that may share it with another variable:
+// TLA+ values are copies, so the other variable would miss the change.
+func (g *gen) checkShared(target ast.Expr, en *env) {
+	x := target
+	for {
+		switch e := x.(type) {
+		case *ast.ParenExpr:
+			x = e.X
+			continue
+		case *ast.IndexExpr:
+			x = e.X
+			continue
+		case *ast.SelectorExpr:
+			x = e.X
+			continue
+		}
+		break
+	}
+	id, ok := x.(*ast.Ident)
+	if !ok || en.isGlobal(id) {
+		return
+	}
+	if a, ok := en.lookupAlias(id.Name); ok {
+		g.checkShared(a.expr, a.env)
+		return
+	}
+	if obj := g.m.Info.ObjectOf(id); !g.ownsWhatItHolds(obj) {
+		g.fail(target, "a change to a map or slice through %s, which may share it with another variable", id.Name)
+	}
+}
+
+// ownsWhatItHolds reports whether a local variable only ever gets maps and slices that
+// nothing else has.
+func (g *gen) ownsWhatItHolds(obj types.Object) bool {
+	declared, fresh := false, true
+	check := func(x ast.Expr) {
+		switch x := ast.Unparen(x).(type) {
+		case *ast.CompositeLit:
+			return
+		case *ast.Ident:
+			if g.m.Info.Types[x].IsNil() {
+				return
+			}
+		case *ast.CallExpr:
+			id, ok := ast.Unparen(x.Fun).(*ast.Ident)
+			if !ok {
+				break
+			}
+			if b, ok := g.m.Info.Uses[id].(*types.Builtin); ok && b.Name() == "make" {
+				return
+			} else if ok && b.Name() == "append" {
+				switch to := ast.Unparen(x.Args[0]).(type) {
+				case *ast.CompositeLit:
+					return
+				case *ast.Ident:
+					if g.m.Info.ObjectOf(to) == obj {
+						return
+					}
+				case *ast.CallExpr: // append([]int(nil), xs...)
+					if g.m.Info.Types[to.Fun].IsType() && g.m.Info.Types[ast.Unparen(to.Args[0])].IsNil() {
+						return
+					}
+				}
+			}
+		}
+		fresh = false
+	}
+	for _, n := range g.m.Nodes {
+		switch n := n.(type) {
+		case *ast.ValueSpec:
+			for i, id := range n.Names {
+				if g.m.Info.Defs[id] != obj {
+					continue
+				}
+				declared = true
+				if len(n.Values) == len(n.Names) {
+					check(n.Values[i])
+				} else if len(n.Values) > 0 {
+					fresh = false
+				}
+			}
+		case *ast.AssignStmt:
+			for i, l := range n.Lhs {
+				id, ok := ast.Unparen(l).(*ast.Ident)
+				if !ok || g.m.Info.ObjectOf(id) != obj {
+					continue
+				}
+				declared = declared || n.Tok == token.DEFINE
+				if len(n.Lhs) == len(n.Rhs) {
+					check(n.Rhs[i])
+				} else {
+					fresh = false
+				}
+			}
+		}
+	}
+	return declared && fresh // a parameter or a range variable is not declared here
 }
 
 func (g *gen) isPanic(call *ast.CallExpr) bool {

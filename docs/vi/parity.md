@@ -63,7 +63,7 @@ lộ trình, mục giá trị nhất đứng đầu mỗi phần.
       Chỉ có ở engine gốc.
 - [x] Interface, type switch và type assertion, kiểu lỗi của riêng bạn với `errors.Is`
       và `errors.As`. Chỉ có ở engine gốc.
-- [ ] Generics.
+- [x] Generics: hàm và kiểu generic, trên cả hai engine.
 - [ ] Check: hàm exported `func() error` làm quy tắc phải trả nil (loại check chỉ cần
       chạy được của tla-py).
 

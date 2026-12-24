@@ -96,7 +96,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 					obj := t.On // a call that was blocked keeps the lock it evaluated
 					t.On = nil
 					if obj == nil {
-						obj = in.syncObj(call, sel, in.m.Info.Selections[sel], sc)
+						obj = in.syncObj(call, sel, in.m.Selections[sel], sc)
 					}
 					if in.syncStmt(t, s, what, obj, sync) {
 						t.On = obj

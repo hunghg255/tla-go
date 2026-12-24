@@ -5,6 +5,8 @@ import (
 	"go/types"
 	"strconv"
 	"strings"
+
+	"github.com/hunghg255/tla-go/internal/model"
 )
 
 // sync.WaitGroup, as package sync runs it.
@@ -118,7 +120,7 @@ func (in *Interp) overwriteSync(at ast.Node, old, v Value) {
 
 // syncMethod returns the type of package sync whose method sel is, also
 // when a struct that embeds the type promotes the method.
-func syncMethod(sel *types.Selection) string {
+func syncMethod(sel model.Selection) string {
 	if sel == nil || sel.Kind() != types.MethodVal {
 		return ""
 	}
@@ -131,7 +133,7 @@ func syncMethod(sel *types.Selection) string {
 
 // syncObj evaluates the lock or wait group a method is called on: x in
 // x.Lock(), or the field of x that promotes Lock.
-func (in *Interp) syncObj(call *ast.CallExpr, f *ast.SelectorExpr, sel *types.Selection, sc *Scope) Value {
+func (in *Interp) syncObj(call *ast.CallExpr, f *ast.SelectorExpr, sel model.Selection, sc *Scope) Value {
 	v := in.eval(f.X, sc)
 	path := sel.Index()
 	for _, i := range path[:len(path)-1] {
@@ -183,7 +185,7 @@ func (in *Interp) blockingSync(call *ast.CallExpr) (*ast.SelectorExpr, string) {
 	if !ok {
 		return nil, ""
 	}
-	typ := syncMethod(in.m.Info.Selections[f])
+	typ := syncMethod(in.m.Selections[f])
 	switch what := typ + "." + f.Sel.Name; what {
 	case "Mutex.Lock", "RWMutex.Lock", "RWMutex.RLock", "WaitGroup.Wait":
 		return f, what

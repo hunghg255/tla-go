@@ -100,15 +100,25 @@ func (f *FuncVal) Name() string {
 	if f.Decl.Recv == nil || len(f.Decl.Recv.List) == 0 {
 		return f.Decl.Name.Name
 	}
-	switch t := f.Decl.Recv.List[0].Type.(type) {
-	case *ast.StarExpr:
-		if id, ok := t.X.(*ast.Ident); ok {
-			return "(*" + id.Name + ")." + f.Decl.Name.Name
-		}
-	case *ast.Ident:
-		return t.Name + "." + f.Decl.Name.Name
+	t := f.Decl.Recv.List[0].Type
+	star, isPtr := t.(*ast.StarExpr)
+	if isPtr {
+		t = star.X
 	}
-	return f.Decl.Name.Name
+	switch g := t.(type) { // the receiver of a generic type: Stack[T]
+	case *ast.IndexExpr:
+		t = g.X
+	case *ast.IndexListExpr:
+		t = g.X
+	}
+	id, ok := t.(*ast.Ident)
+	switch {
+	case !ok:
+		return f.Decl.Name.Name
+	case isPtr:
+		return "(*" + id.Name + ")." + f.Decl.Name.Name
+	}
+	return id.Name + "." + f.Decl.Name.Name
 }
 
 func newMap() *MapObj { return &MapObj{Entries: map[string]*MapEntry{}} }
@@ -615,7 +625,7 @@ func (p *printer) format(v Value) {
 	case *StructVal:
 		st := structOf(v.Type)
 		if named, ok := v.Type.(*types.Named); ok {
-			b.WriteString(named.Obj().Name())
+			b.WriteString(bareName(named))
 		}
 		b.WriteString("{")
 		for i, f := range v.Fields {
@@ -704,14 +714,14 @@ func (p *printer) format(v Value) {
 func (p *printer) iface(v IfaceVal) {
 	if ptr, ok := v.T.Type.Underlying().(*types.Pointer); ok && isNilValue(v.Val) {
 		if named, ok := types.Unalias(ptr.Elem()).(*types.Named); ok {
-			p.b.WriteString("(*" + named.Obj().Name() + ")(nil)")
+			p.b.WriteString("(*" + bareName(named) + ")(nil)")
 			return
 		}
 	}
 	name := ""
 	if basic, ok := v.T.Type.Underlying().(*types.Basic); ok {
 		if named, ok := types.Unalias(v.T.Type).(*types.Named); ok {
-			name = named.Obj().Name()
+			name = bareName(named)
 		} else if k := basic.Kind(); k != types.Int && k != types.String && k != types.Bool && k != types.Float64 {
 			name = types.Typ[k].Name()
 		}
