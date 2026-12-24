@@ -78,7 +78,9 @@ actions.
   early return, but it reads as a precondition.
 - A `panic` the model raises itself refuses the call, as if it never
   happened. `--strict-panics` (or `--crashes`) reports these too, except the
-  ones an action declares with `//tla:expected ErrX`.
+  ones an action declares with `//tla:expected ErrX`. A panic that the
+  model recovers from (`defer` and `recover`) is neither: the call goes on
+  as in Go, and its changes stay.
 - A Go runtime error (index out of range, nil map write, division by zero,
   nil pointer dereference) is a bug and
   fails the check (exit 12).

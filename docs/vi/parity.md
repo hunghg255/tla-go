@@ -17,6 +17,8 @@ lộ trình, mục giá trị nhất đứng đầu mỗi phần.
 - [x] Lỗi runtime làm phép kiểm thất bại; `--strict-panics` / `--crashes` thất bại cả
       khi model tự panic; `//tla:expected` và `--expect` khai báo các panic có chủ
       đích (`@tla.expected`, `--expect` của tla-py)
+- [x] `recover`, với các lời gọi `defer` khi panic và đúng nội dung lỗi của Go (tla-py
+      chạy `try`/`except` của Python). Chỉ có ở engine gốc.
 - [x] Kiểm deadlock (`--check-deadlock`)
 - [x] Nói hàm nào được kiểm và vì sao hàm khác không (`--explain`)
 - [x] Method, value và pointer receiver, aliasing qua con trỏ và map, `func init`

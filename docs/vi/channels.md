@@ -115,7 +115,8 @@ như ở `tla.Yield()`.
 - **Panic trong goroutine** làm crash cả chương trình, như trong Go. Phép kiểm
   luôn báo nó (`A goroutine panicked`), kể cả khi không có `--strict-panics`.
   Trong action, panic vẫn là từ chối lời gọi. Trong goroutine thì không có
-  caller nào để từ chối.
+  caller nào để từ chối. Goroutine tự recover panic của nó thì không làm crash
+  chương trình.
 
 Channel được in dưới dạng buffer và sức chứa: `chan[1, 2] (cap 2)`, hoặc
 `chan[] (cap 0, closed)`. Goroutine được gọi tên bằng lời gọi của nó,

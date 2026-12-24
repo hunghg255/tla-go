@@ -39,6 +39,7 @@ type Task struct {
 	WG    *WaitGroupObj  // wg.Go(f): the wait group it calls Done on when it returns
 	GoAt  ast.Node       // the go statement or wg.Go call that started it
 
+	panic *panicking    // a deferred call: the panic it runs in, which its recover stops
 	root  *Scope        // set when the function frame ends, to read named results
 	ftype *ast.FuncType // the type of the function the task runs
 }
@@ -296,6 +297,7 @@ func (e *encoder) value(v Value) {
 			return
 		}
 		e.str(v.Msg)
+		e.bool(v.Runtime)
 		e.value(v.Wrap)
 	case SyncPtr:
 		e.byte('y')
@@ -604,7 +606,7 @@ func (c *cloner) value(v Value) Value {
 		if done, ok := c.memo[v]; ok {
 			return done.(*ErrorObj)
 		}
-		out := &ErrorObj{Msg: v.Msg}
+		out := &ErrorObj{Msg: v.Msg, Runtime: v.Runtime}
 		c.memo[v] = out
 		out.Wrap = c.value(v.Wrap)
 		return out

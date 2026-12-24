@@ -42,8 +42,10 @@ type Interp struct {
 	clock    int                       // the clock of the state being run
 	oldClock int                       // and of the state before the step, for tla.Old
 
-	cur     *State // the state a step is building: goroutines and blocked calls live in it
-	running *Task  // the call the step runs, which a go statement's goroutine takes its fairness from
+	cur     *State     // the state a step is building: goroutines and blocked calls live in it
+	frame   *Task      // the function being run, which recover belongs to
+	next    *panicking // the panic that the deferred function about to run may recover
+	running *Task      // the call the step runs, which a go statement's goroutine takes its fairness from
 
 	once map[*ast.CallExpr]Value // set while x op= y evaluates x (see update)
 
@@ -87,7 +89,11 @@ func (in *Interp) Model() *model.Model { return in.m }
 
 // RuntimeError is an error Go itself would raise (index out of range, nil
 // map write, division by zero...). It is a bug in the model's code.
-type RuntimeError struct{ Pos, Msg string }
+type RuntimeError struct {
+	Pos, Msg string
+	kind     crashKind
+	value    Value // what recover returns, once it is made
+}
 
 func (e *RuntimeError) Error() string { return e.Pos + ": " + e.Msg }
 
@@ -110,7 +116,7 @@ type Unsupported struct{ Pos, Msg string }
 func (e *Unsupported) Error() string { return e.Pos + ": not supported: " + e.Msg }
 
 func (in *Interp) runtimeErr(n ast.Node, format string, args ...any) {
-	panic(&RuntimeError{in.m.Pos(n.Pos()), fmt.Sprintf(format, args...)})
+	in.fail(n, crashError, format, args...)
 }
 
 func (in *Interp) unsupported(n ast.Node, format string, args ...any) {
@@ -118,12 +124,15 @@ func (in *Interp) unsupported(n ast.Node, format string, args ...any) {
 }
 
 // catch turns the interpreter's panics back into errors.
-func catch(err *error) {
+func (in *Interp) catch(err *error) {
 	if r := recover(); r != nil {
 		switch e := r.(type) {
 		case *RuntimeError:
 			*err = e
 		case *Refusal:
+			if e.Value != nil && e.Msg == "" { // only now: Error runs, if nothing recovers
+				e.Msg = in.panicMessage(e.call, e.Value)
+			}
 			*err = e
 		case *Unsupported:
 			*err = e
@@ -138,7 +147,7 @@ func catch(err *error) {
 func (in *Interp) tick(n ast.Node) {
 	in.steps++
 	if in.steps > in.opts.StepLimit {
-		in.runtimeErr(n, "the call did not finish after %d statements; is there an endless loop?", in.opts.StepLimit)
+		in.fail(n, crashFatal, "the call did not finish after %d statements; is there an endless loop?", in.opts.StepLimit)
 	}
 }
 
@@ -804,17 +813,17 @@ func (in *Interp) index(e *ast.IndexExpr, sc *Scope, commaOK bool) Value {
 	switch xv := x.(type) {
 	case SliceVal:
 		if i < 0 || i >= int64(xv.Len) {
-			in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+			in.indexRange(e, i, xv.Len)
 		}
 		return xv.Arr.Elems[xv.Off+int(i)]
 	case *ArrayVal:
 		if i < 0 || i >= int64(len(xv.Elems)) {
-			in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+			in.indexRange(e, i, len(xv.Elems))
 		}
 		return xv.Elems[i]
 	case string:
 		if i < 0 || i >= int64(len(xv)) {
-			in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv))
+			in.indexRange(e, i, len(xv))
 		}
 		return int64(xv[i])
 	}
@@ -832,24 +841,25 @@ func (in *Interp) slice(e *ast.SliceExpr, sc *Scope) Value {
 	}
 	switch xv := x.(type) {
 	case string:
-		lo, hi := bound(e.Low, 0), bound(e.High, len(xv))
+		max := len(xv)
+		lo, hi := bound(e.Low, 0), bound(e.High, max)
 		if lo < 0 || hi > len(xv) || lo > hi {
-			in.runtimeErr(e, "slice bounds out of range [%d:%d] with length %d", lo, hi, len(xv))
+			in.sliceBounds(e, lo, hi, max, len(xv), "length")
 		}
 		return xv[lo:hi]
 	case SliceVal:
 		lo, hi, max := bound(e.Low, 0), bound(e.High, xv.Len), bound(e.Max, xv.Cap)
 		if lo < 0 || hi < lo || max < hi || max > xv.Cap {
-			in.runtimeErr(e, "slice bounds out of range [%d:%d:%d] with capacity %d", lo, hi, max, xv.Cap)
+			in.sliceBounds(e, lo, hi, max, xv.Cap, "capacity")
 		}
 		if xv.Arr == nil {
 			return xv
 		}
 		return SliceVal{Arr: xv.Arr, Off: xv.Off + lo, Len: hi - lo, Cap: max - lo}
 	case *ArrayVal:
-		lo, hi := bound(e.Low, 0), bound(e.High, len(xv.Elems))
-		if lo < 0 || hi < lo || hi > len(xv.Elems) {
-			in.runtimeErr(e, "slice bounds out of range [%d:%d] with length %d", lo, hi, len(xv.Elems))
+		lo, hi, max := bound(e.Low, 0), bound(e.High, len(xv.Elems)), bound(e.Max, len(xv.Elems))
+		if lo < 0 || hi < lo || max < hi || max > len(xv.Elems) {
+			in.sliceBounds(e, lo, hi, max, len(xv.Elems), "length")
 		}
 		in.unsupported(e, "slicing an array (it would share the array's storage)")
 	}
@@ -926,7 +936,7 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 			k := in.evalTo(e.Index, sc, in.typeOf(e.X).Underlying().(*types.Map).Key())
 			return func(v Value) {
 				if xv == nil {
-					in.runtimeErr(e, "assignment to entry in nil map")
+					in.fail(e, crashPlain, "assignment to entry in nil map")
 				}
 				in.checkKey(k, e.Index)
 				in.checkNaNKey(k, e.Index)
@@ -940,7 +950,7 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 			i := in.evalInt(e.Index, sc)
 			return func(v Value) {
 				if i < 0 || i >= int64(xv.Len) {
-					in.runtimeErr(e, "index out of range [%d] with length %d", i, xv.Len)
+					in.indexRange(e, i, xv.Len)
 				}
 				in.setSlot(e, &xv.Arr.Elems[xv.Off+int(i)], v)
 			}
@@ -948,7 +958,7 @@ func (in *Interp) placeOf(e ast.Expr, sc *Scope) func(Value) {
 			i := in.evalInt(e.Index, sc)
 			return func(v Value) {
 				if i < 0 || i >= int64(len(xv.Elems)) {
-					in.runtimeErr(e, "index out of range [%d] with length %d", i, len(xv.Elems))
+					in.indexRange(e, i, len(xv.Elems))
 				}
 				in.setSlot(e, &xv.Elems[i], v)
 			}

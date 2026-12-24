@@ -58,6 +58,8 @@ type PtrVal struct{ Target *StructVal }
 type ErrorObj struct {
 	Msg  string
 	Wrap Value // the error wrapped with %w, or nil
+
+	Runtime bool // a runtime.Error, which recover returned
 }
 
 // MutexObj is a sync.Mutex.
@@ -454,6 +456,9 @@ func (id identity) equal(a, b Value) bool {
 		return id.equal(av.Val, bv.Val)
 	case *ErrorObj:
 		bv, ok := b.(*ErrorObj)
+		if ok && av != nil && bv != nil && av != bv && av.Runtime && bv.Runtime && av.Msg == bv.Msg {
+			panic(uncomparable{}) // some are equal by value, and some hold an address
+		}
 		return ok && id.same(av, bv)
 	case *ChanObj:
 		if bv, ok := b.(*ChanObj); ok {

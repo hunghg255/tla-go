@@ -17,6 +17,8 @@ done; unticked ones are the roadmap, most valuable first in each section.
 - [x] Runtime errors fail a check; `--strict-panics` / `--crashes` fail on
       the model's own panics too; `//tla:expected` and `--expect` declare
       the designed ones (tla-py's `@tla.expected`, `--expect`)
+- [x] `recover`, with the panic's deferred calls and Go's own error texts
+      (tla-py runs Python's `try`/`except`). Native engine only.
 - [x] Deadlock checking (`--check-deadlock`)
 - [x] Say which functions are checked and why not (`--explain`)
 - [x] Methods, value and pointer receivers, aliasing through pointers and

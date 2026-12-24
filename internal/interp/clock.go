@@ -68,7 +68,7 @@ func (in *Interp) passTime(s *State) (step *Step, err error) {
 	if in.m.TimeUse == nil || s.Clock >= in.opts.MaxClockSteps {
 		return nil, ErrNotEnabled
 	}
-	defer catch(&err)
+	defer in.catch(&err)
 	next, same := clone(s)
 	next.Clock++
 	in.globals, in.cur, in.old, in.steps, in.once = next.Globals, next, nil, 0, nil

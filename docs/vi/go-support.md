@@ -19,7 +19,7 @@ không bao giờ đoán. `tla-go --explain` liệt kê những gì được ki�
 | Kiểu | `bool`, mọi kiểu số nguyên (tràn vòng như Go, cả không dấu), `float32`/`float64`, `string`, struct, mảng, slice, map, con trỏ tới struct, kiểu có tên và các hằng của nó, interface (`error`, `any`, của bạn, cả loại nhúng), `sync.Mutex` |
 | Câu lệnh | `if` (có init), `for` (ba mệnh đề, một điều kiện, vô hạn), `range` trên int, slice, mảng, string và map, `switch` (có init, không tag, `fallthrough`), type switch, type assertion (`x.(T)` và `v, ok := x.(T)`), label với `break`/`continue`, `return` (cả kết quả có tên), `defer` (mọi lời gọi), `:=`, `=`, `op=`, `++`/`--`, gán nhiều biến |
 | Hàm | hàm và method (value và pointer receiver) khai báo trong model, hàm và kiểu generic, hàm phụ variadic, nhiều kết quả, `func init()`; giá trị hàm: function literal (closure), hàm đã khai báo và method value dùng như giá trị, biến, trường, phần tử slice và kết quả có kiểu hàm, gọi chúng, `defer func() {...}()` |
-| Builtin | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `print`, `println` |
+| Builtin | `len`, `cap`, `append`, `delete`, `clear`, `make`, `new`, `copy`, `min`, `max`, `panic`, `recover`, `print`, `println` |
 | `strings` | `Contains`, `HasPrefix`, `HasSuffix`, `Index`, `LastIndex`, `IndexByte`, `LastIndexByte`, `Cut`, `Compare`, `ContainsRune`, `ContainsAny`, `ToUpper`, `ToLower`, `TrimSpace`, `Trim`, `TrimPrefix`, `TrimSuffix`, `Repeat`, `Replace`, `ReplaceAll`, `Count`, `EqualFold`, `Split`, `Fields`, `Join` |
 | `strconv` | `Itoa`, `Atoi`, `FormatInt`, `Quote` |
 | `errors`, `fmt` | `errors.New`, `errors.Is`, `errors.As`, `errors.Unwrap`, kiểu lỗi của riêng bạn, `fmt.Errorf` (với `%w`), `fmt.Sprintf`, `Sprint`, `Sprintln`, `Print*` (các verb `%v %s %w %q %d %x %X %o %b %c %U`) |
@@ -69,6 +69,14 @@ Những điểm ngữ nghĩa cần biết:
   nó cùng đổi một biến, cả qua nhiều bước (closure giữ trong biến trạng thái có
   thể đổi biến cục bộ của một lời gọi đang dừng ở `tla.Yield`). Mỗi vòng của
   `for` có biến lặp riêng (Go 1.22). Gọi một hàm nil là lỗi runtime.
+- **Panic chạy các lời gọi `defer`**, và `recover` chặn nó như trong Go: chỉ
+  trong chính hàm được `defer`, không phải trong hàm mà nó gọi. Những thay đổi
+  trước khi panic được giữ lại. Lỗi runtime được recover thành một `error` với
+  đúng nội dung của Go (`runtime error: index out of range [5] with length 3`).
+  Không gì recover được lỗi fatal (unlock một mutex chưa khoá) hay `tla.Assume`.
+  tla-go dừng với `unsupported` ở chỗ nội dung không chắc chắn (nội dung của
+  `panic(nil)` tuỳ phiên bản Go), và ở các kiểu
+  riêng của runtime (`*runtime.TypeAssertionError`).
 - **Sắp xếp bằng hàm so sánh dùng chính sort của Go.** `slices.SortFunc`,
   `sort.Slice` và các dạng stable chạy code của thư viện chuẩn, nên các phần tử
   bằng nhau có cùng thứ tự, và hàm được gọi cùng số lần, như trong chương trình
@@ -90,7 +98,8 @@ qua con trỏ.
 
 Đặc tả Go để ngỏ một thứ tự: trong `n += f()` hay `n + f()`, khi `f` thay đổi
 `n`, tla-go đọc `n` trước, còn trình biên dịch Go thường gọi `f` trước. Viết
-`d := f(); n += d` để cố định thứ tự.
+`d := f(); n += d` để cố định thứ tự. Với `xs[9] + f()` trong một hàm có recover
+cũng vậy: chỉ số có thể panic trước hoặc sau khi `f` chạy.
 
 Engine gốc được fuzz so với trình biên dịch Go: các chương trình ngẫu nhiên chạy
 trên cả hai, và mọi biến phải khớp sau mỗi bước
@@ -123,7 +132,7 @@ Bộ dịch bao gồm những gì engine gốc làm được, trừ:
   được); số nguyên lớn hơn `int64` lớn nhất;
 - con trỏ, trừ pointer receiver của method (được dịch thành bí danh của biến mà
   nó trỏ tới);
-- `defer`, trừ `defer mu.Unlock()` trong thân của chính action;
+- `recover`, và `defer`, trừ `defer mu.Unlock()` trong thân của chính action;
 - `tla.Yield` trong vòng lặp hay switch, hoặc trong hàm phụ (hãy đặt nó trong
   code tuần tự hoặc nhánh `if` của chính action);
 - `mu.Lock()` trong vòng lặp; `break`/`continue` có label;

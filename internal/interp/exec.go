@@ -17,12 +17,23 @@ const (
 
 // run executes a task until it finishes, yields or blocks. With sync set,
 // the task is a helper call and may neither yield nor block.
-func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
+func (in *Interp) run(t *Task, sync bool) (st status, ret Tuple) {
+	outer := in.frame
+	in.frame = t
+	defer func() { in.frame = outer }()
+	p := in.guard(func() { st, ret = in.exec(t, sync) })
+	if p == nil && st != statusDone {
+		return st, nil
+	}
+	return statusDone, in.finish(t, ret, p)
+}
+
+// exec runs a task's statements, up to its deferred calls.
+func (in *Interp) exec(t *Task, sync bool) (status, Tuple) {
 	var ret Tuple
-	returned := false
 	for {
 		if len(t.Frames) == 0 {
-			return statusDone, in.finish(t, ret, returned)
+			return statusDone, ret
 		}
 		f := t.Frames[len(t.Frames)-1]
 		if f.Kind == frameRange && f.PC < 0 {
@@ -134,7 +145,6 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			f.PC++
 		case *ast.ReturnStmt:
 			ret = in.returnValues(t, s, sc)
-			returned = true
 			t.root, t.ftype = t.Frames[0].Scopes[0], funcType(t.Frames[0].Node)
 			t.Frames = nil
 		case *ast.BlockStmt:
@@ -162,7 +172,7 @@ func (in *Interp) run(t *Task, sync bool) (status, Tuple) {
 			in.branch(t, s)
 		case *ast.DeferStmt:
 			fn := in.resolve(s.Call, sc)
-			if fn.kind == callBuiltin && fn.name != "close" {
+			if fn.kind == callBuiltin && fn.name != "close" && fn.name != "panic" {
 				in.unsupported(s, "deferring the builtin %s", fn.name)
 			}
 			t.Defers = append(t.Defers, &Deferred{Call: s.Call, Fn: fn, Args: in.args(s.Call, sc)})
@@ -234,23 +244,44 @@ func resultNames(ft *ast.FuncType) []string {
 	return names
 }
 
-// finish runs deferred calls and collects the results.
-func (in *Interp) finish(t *Task, ret Tuple, returned bool) Tuple {
-	var root *Scope
-	var ft *ast.FuncType
-	if t.root != nil {
-		root, ft = t.root, t.ftype
+// finish runs the deferred calls and collects the results. p is the panic
+// that ended the function's body, if one did. A deferred call may recover
+// it, and may panic itself; what no deferred call recovers goes on in the
+// caller.
+func (in *Interp) finish(t *Task, ret Tuple, p error) Tuple {
+	if p != nil && len(t.Frames) > 0 {
+		f := t.Frames[0]
+		t.root, t.ftype = f.Scopes[0], funcType(f.Node)
+		// a recovered function returns its results as they are
+		res := in.signature(f.Node).Results()
+		for i := 0; i < res.Len() && len(t.Defers) > 0; i++ {
+			ret = append(ret, in.Zero(res.At(i).Type(), f.Node))
+		}
+		t.Frames = nil
 	}
 	for len(t.Defers) > 0 {
 		d := t.Defers[len(t.Defers)-1]
 		t.Defers = t.Defers[:len(t.Defers)-1]
-		in.invoke(d.Call, d.Fn, d.Args)
+		cur := &panicking{err: p}
+		if p != nil && (d.Fn.kind == callUser || d.Fn.kind == callLit) {
+			in.next = cur
+		}
+		switch q := in.guard(func() { in.invoke(d.Call, d.Fn, d.Args) }); {
+		case q != nil:
+			p = replaced(p, q)
+		case cur.recovered:
+			p = nil
+		}
+		in.next = nil
 	}
-	if ft != nil {
-		if names := resultNames(ft); names != nil {
+	if p != nil {
+		panic(p)
+	}
+	if t.ftype != nil {
+		if names := resultNames(t.ftype); names != nil {
 			out := make(Tuple, len(names))
 			for i, n := range names {
-				if s, j := root.lookup(n); s != nil {
+				if s, j := t.root.lookup(n); s != nil {
 					out[i] = s.Vals[j]
 				}
 			}

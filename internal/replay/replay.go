@@ -60,11 +60,11 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 		return Outcome{Skipped: true, Reason: err.Error()}
 	}
 	defer os.RemoveAll(dir)
-	main, err := harness(m, in, res)
+	src, err := harness(m, in, res)
 	if err != nil {
 		return Outcome{Skipped: true, Reason: err.Error()}
 	}
-	if err := writeModule(dir, m, main); err != nil {
+	if err := writeModule(dir, m, src); err != nil {
 		return Outcome{Skipped: true, Reason: err.Error()}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -87,36 +87,48 @@ func Replay(m *model.Model, in *interp.Interp, res *check.Result) Outcome {
 	return compare(m, res, out, stderr.String())
 }
 
-func writeModule(dir string, m *model.Model, main string) error {
+// writeModule writes a program that runs the model with the harness src. Both
+// are in a package named like the model's, since Go's messages name types
+// with their package.
+func writeModule(dir string, m *model.Model, src string) error {
+	name := m.Pkg.Name()
+	pkg := "model/" + name + "/"
+	if name == "main" {
+		pkg = ""
+	}
 	files := map[string]string{
 		"go.mod":                      "module tlagoreplay\n\ngo 1.22\n\nrequire github.com/hunghg255/tla-go v0.0.0\n\nreplace github.com/hunghg255/tla-go => ./tlamod\n",
 		"tlamod/go.mod":               "module github.com/hunghg255/tla-go\n\ngo 1.22\n",
 		"tlamod/tla/tla.go":           tla.Source,
 		"tlamod/tlaclock/tlaclock.go": clockSource,
-		"zz_tla_replay.go":            main,
+		"main.go":                     "package main\n\nimport model \"tlagoreplay/model/" + name + "\"\n\nfunc main() { model.TlaReplayMain() }\n",
+		pkg + "zz_tla_replay.go":      strings.Replace(src, "package main", "package "+name, 1),
+	}
+	renamed := func(f *ast.File, from, to string) {
+		for _, d := range f.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == from {
+				fd.Name.Name = to
+			}
+		}
+	}
+	if name == "main" { // cannot be imported
+		delete(files, "main.go")
+		files[pkg+"main.go"] = "package main\n\nfunc main() { TlaReplayMain() }\n"
 	}
 	for i, f := range m.Files {
-		f.Name.Name = "main"
-		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "main" {
-				fd.Name.Name = "tlaGoOriginalMain"
-			}
+		if name == "main" {
+			renamed(f, "main", "tlaGoOriginalMain")
 		}
 		undo := useClock(m, f)
 		var buf bytes.Buffer
 		err := format.Node(&buf, m.Fset, f)
 		// put the names back: the model is still used afterwards
 		undo()
-		f.Name.Name = m.Pkg.Name()
-		for _, d := range f.Decls {
-			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil && fd.Name.Name == "tlaGoOriginalMain" {
-				fd.Name.Name = "main"
-			}
-		}
+		renamed(f, "tlaGoOriginalMain", "main")
 		if err != nil {
 			return err
 		}
-		files[fmt.Sprintf("model_%d.go", i)] = buf.String()
+		files[fmt.Sprintf("%smodel_%d.go", pkg, i)] = buf.String()
 	}
 	for name, text := range files {
 		p := filepath.Join(dir, name)
@@ -476,7 +488,7 @@ import (
 	"github.com/hunghg255/tla-go/tlaclock"
 )
 
-func main() { tlaReplay() }
+func TlaReplayMain() { tlaReplay() }
 
 `
 
@@ -713,7 +725,7 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 		t := e.Type()
 		if t.Kind() == reflect.Pointer {
 			switch t.Elem().PkgPath() {
-			case "errors", "fmt", "strconv": // made by errors.New and the like
+			case "errors", "fmt", "strconv", "runtime": // made by errors.New and the like
 				b.WriteString("error(" + strconv.Quote(e.Interface().(error).Error()) + ")")
 				return
 			}
@@ -721,6 +733,10 @@ func tlaFmt(b *strings.Builder, v reflect.Value) {
 				b.WriteString("(*" + tlaTypeName(t.Elem()) + ")(nil)")
 				return
 			}
+		}
+		if t.PkgPath() == "runtime" { // recovered
+			b.WriteString("error(" + strconv.Quote(e.Interface().(error).Error()) + ")")
+			return
 		}
 		switch t {
 		case reflect.TypeOf(0), reflect.TypeOf(""), reflect.TypeOf(false), reflect.TypeOf(0.0):
@@ -755,10 +771,14 @@ func tlaTypeName(t reflect.Type) string {
 var tlaLiteralName = regexp.MustCompile("(^glob\\.)|(\\.func[0-9]+(\\.[0-9]+)*$)")
 
 // tlaFuncName turns the compiler's name of a function into the trace's:
-// main.F is F, main.(*T).M-fm (a method value) is (*T).M, and a function
+// m.F is F, m.(*T).M-fm (a method value) is (*T).M, and a function
 // literal (main.F.func1, main.glob..func1) is literal.
 func tlaFuncName(name string) string {
-	name = strings.TrimPrefix(strings.ReplaceAll(name, "[...]", ""), "main.")
+	name = strings.ReplaceAll(name, "[...]", "")
+	if after, ok := strings.CutPrefix(name, "tlagoreplay/model/"); ok {
+		_, name, _ = strings.Cut(after, ".")
+	}
+	name = strings.TrimPrefix(name, "main.")
 	if strings.HasPrefix(name, "go:interface") {
 		return "interface" + strings.TrimSuffix(name[strings.LastIndex(name, "."):], "-fm")
 	}

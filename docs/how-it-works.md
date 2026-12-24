@@ -83,7 +83,7 @@ TLA_GO_FUZZ=50 TLA_GO_FUZZ_SEED=1000 go test -run Fuzz -timeout 30m ./internal/r
 
 The programs cover the sequential language: integers, floats, strings,
 structs, arrays, slices, maps, pointers, closures, methods, interfaces,
-generics, `defer`,
+generics, `defer`, `recover`,
 loops, `switch`, `fmt`, and calls paused at `tla.Yield`. They do not cover
 channels, goroutines or package sync, whose order Go itself does not fix.
 

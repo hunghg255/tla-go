@@ -235,7 +235,9 @@ func Withdraw(amount int) {
 
 hoặc trên dòng lệnh: `tla-go model.go --crashes --expect ErrInsufficient`.
 Panic khớp khi `errors.Is(value, ErrInsufficient)`, nên
-`panic(fmt.Errorf("withdraw: %w", ErrInsufficient))` cũng khớp.
+`panic(fmt.Errorf("withdraw: %w", ErrInsufficient))` cũng khớp. Panic mà code tự
+recover thì không bị báo. Lỗi runtime vẫn là lỗi runtime khi một lời gọi `defer`
+chỉ panic lại với giá trị khác.
 
 ## Chưa hỗ trợ
 
